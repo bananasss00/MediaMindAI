@@ -115,6 +115,29 @@ SUPPORTED_TEXTS  = ('.txt', '.md', '.json', '.csv')
 ITEMS_PER_PAGE = 50
 
 # ==========================================
+# МОДЕЛИ ЭМБЕДДИНГОВ И NSFW-АДАПТЕРЫ (LoRA)
+# ==========================================
+# Базовые SFW-модели эмбеддингов:
+EMBEDDING_MODELS = [
+    'Qwen/Qwen3-VL-Embedding-2B',
+    'Qwen/Qwen3-VL-Embedding-8B',
+]
+# NSFW-версии (дообученные сообществом). Важно: это НЕ полноценные модели,
+# а LoRA-адаптеры поверх базовой модели. Поиск NSFW-версии 8B на HuggingFace
+# пока ничего не даёт - существует только 2B (Hyphonical/Qwen3-VL-Embedding-2B-NSFW).
+NSFW_EMBEDDING_MODELS = [
+    'Hyphonical/Qwen3-VL-Embedding-2B-NSFW',
+]
+# Реестр NSFW-адаптеров: {имя репозитория адаптера: имя репозитория базовой модели}
+# Когда на HuggingFace появится NSFW-версия 8B, просто допишите строку:
+#   'Hyphonical/Qwen3-VL-Embedding-8B-NSFW': 'Qwen/Qwen3-VL-Embedding-8B',
+NSFW_ADAPTER_BASE = {
+    'Hyphonical/Qwen3-VL-Embedding-2B-NSFW': 'Qwen/Qwen3-VL-Embedding-2B',
+}
+# Сводный список для выпадающих списков UI:
+ALL_EMBEDDING_MODELS = EMBEDDING_MODELS + NSFW_EMBEDDING_MODELS
+
+# ==========================================
 # МЕНЕДЖМЕНТ КОНФИГУРАЦИЙ
 # ==========================================
 def load_config():
@@ -622,7 +645,11 @@ class SearchEngine:
         local_dir = os.path.join(current_dir, "models", model_name.replace("/", "_"))
         if not os.path.exists(local_dir) or not os.listdir(local_dir):
             self.log(f"Скачивание модели {model_name}...")
-            snapshot_download(repo_id=model_name, local_dir=local_dir, local_dir_use_symlinks=False)
+            try:
+                snapshot_download(repo_id=model_name, local_dir=local_dir, local_dir_use_symlinks=False)
+            except TypeError:
+                # Новые версии huggingface_hub убрали параметр local_dir_use_symlinks
+                snapshot_download(repo_id=model_name, local_dir=local_dir)
         return local_dir
 
     def _unload_embedding_model(self):
@@ -650,16 +677,74 @@ class SearchEngine:
                 self.log("⚠️ ОШИБКА: Для квантования установите пакеты: pip install bitsandbytes accelerate")
         return kwargs
 
+    def _load_nsfw_embedding_model(self, base_path, adapter_path, model_name, kwargs):
+        """Загружает NSFW-модель: LoRA-адаптер поверх базовой Qwen3-VL-Embedding.
+
+        NSFW-версии (например, Hyphonical/Qwen3-VL-Embedding-2B-NSFW) не содержат
+        весов базовой модели - только adapter_model.safetensors. Способ 1 опирается
+        на нативную поддержку PEFT в sentence-transformers 6.x / transformers 5.x:
+        наличие adapter_config.json заставляет их самих скачать базу и наложить
+        адаптер. При неудаче - способ 2: грузим базу вручную и подключаем адаптер.
+        """
+        # Способ 1: нативная загрузка адаптера (ST/transformers сами подтянут базу)
+        try:
+            st = SentenceTransformer(adapter_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
+            self.log(f"NSFW-адаптер {model_name} подключен (нативная загрузка PEFT).")
+            return st
+        except Exception as e:
+            self.log(f"Нативная загрузка адаптера не удалась: {e}")
+            self.log("Пробуем загрузить базу и подключить LoRA-адаптер вручную через peft...")
+
+        # Способ 2: база + PEFT-обёртка с адаптером
+        try:
+            from peft import PeftModel
+            st = SentenceTransformer(base_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
+            first = st._first_module()  # модуль Transformer внутри SentenceTransformer
+            auto_model = getattr(first, 'transformers_model', None)
+            if auto_model is None:
+                auto_model = getattr(first, 'auto_model', None)
+            if auto_model is None:
+                auto_model = getattr(first, 'model', None)
+
+            peft_model = PeftModel.from_pretrained(auto_model, adapter_path, is_trainable=False)
+            if self.quant_mode != "None":
+                # В квантованные (bitsandbytes) веса LoRA влить нельзя - оставляем активную обёртку
+                if hasattr(first, 'model') and not isinstance(getattr(first, 'model'), property):
+                    first.model = peft_model
+                else:
+                    first.auto_model = peft_model
+                self.log("NSFW-адаптер подключен поверх квантованной базы (без слияния весов).")
+            else:
+                # Сливаем LoRA в веса базы: без обёртки быстрее на инференсе
+                merged = peft_model.merge_and_unload()
+                if hasattr(first, 'model') and not isinstance(getattr(first, 'model'), property):
+                    first.model = merged
+                else:
+                    first.auto_model = merged
+                self.log("NSFW-адаптер загружен и влит в веса базовой модели.")
+            return st
+        except Exception as e2:
+            self.log(f"ОШИБКА: не удалось подключить NSFW-адаптер {model_name}: {e2}")
+            raise
+
     def _get_embedding_model(self, model_name):
         current_state = f"{model_name}_{self.quant_mode}"
         if self.current_emb_model_state != current_state or self.embedding_model is None:
             self._unload_embedding_model()
             kwargs = dict(self.model_kwargs)
             kwargs = self._apply_quantization(kwargs)
-            
-            local_model_path = self._download_model(model_name)
-            self.log(f"Загрузка модели {model_name} в VRAM...")
-            self.embedding_model = SentenceTransformer(local_model_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
+
+            adapter_base = NSFW_ADAPTER_BASE.get(model_name)
+            if adapter_base:
+                # NSFW-модель - это LoRA-адаптер поверх базовой модели
+                base_path = self._download_model(adapter_base)
+                adapter_path = self._download_model(model_name)
+                self.log(f"Загрузка NSFW-адаптера {model_name} поверх базы {adapter_base}...")
+                self.embedding_model = self._load_nsfw_embedding_model(base_path, adapter_path, model_name, kwargs)
+            else:
+                local_model_path = self._download_model(model_name)
+                self.log(f"Загрузка модели {model_name} в VRAM...")
+                self.embedding_model = SentenceTransformer(local_model_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
             self.current_emb_model_state = current_state
         return self.embedding_model
 
@@ -3995,7 +4080,7 @@ async def index_page():
                         chk_vid = ui.checkbox('Видео', value=cfg.get('chk_vid', True))
                         chk_txt = ui.checkbox('Текст', value=cfg.get('chk_txt', False))
                     
-                    emb_model = ui.select(['Qwen/Qwen3-VL-Embedding-2B', 'Qwen/Qwen3-VL-Embedding-8B'], value=cfg.get('emb_model', 'Qwen/Qwen3-VL-Embedding-2B'), label='Модель').classes('w-full')
+                    emb_model = ui.select(ALL_EMBEDDING_MODELS, value=cfg.get('emb_model', 'Qwen/Qwen3-VL-Embedding-2B'), label='Модель').classes('w-full').tooltip('Hyphonical/Qwen3-VL-Embedding-2B-NSFW - LoRA-адаптер NSFW, накладывается на базу Qwen3-VL-Embedding-2B')
                     top_k = ui.number('Топ K', value=cfg.get('top_k', 50), format='%.0f').classes('w-full')
                     use_reranker = ui.switch('Глубокий анализ (Reranker)', value=cfg.get('use_reranker', False))
                     rerank_model = ui.select(['Qwen/Qwen3-VL-Reranker-2B', 'Qwen/Qwen3-VL-Reranker-8B'], value=cfg.get('rerank_model', 'Qwen/Qwen3-VL-Reranker-2B')).classes('w-full').bind_visibility_from(use_reranker, 'value')
@@ -4681,7 +4766,7 @@ async def index_page():
                 
                 chk_cache_search = ui.checkbox('Умный Поиск (Qwen Embeddings)', value=cfg.get('chk_cache_search', True)).classes('text-md font-bold text-blue-300')
                 with ui.row().classes('w-full pl-6 pr-6 items-center gap-2').bind_visibility_from(chk_cache_search, 'value'):
-                    emb_model_cache = ui.select(['Qwen/Qwen3-VL-Embedding-2B', 'Qwen/Qwen3-VL-Embedding-8B'], value=cfg.get('emb_model', 'Qwen/Qwen3-VL-Embedding-2B')).classes('flex-1')
+                    emb_model_cache = ui.select(ALL_EMBEDDING_MODELS, value=cfg.get('emb_model', 'Qwen/Qwen3-VL-Embedding-2B')).classes('flex-1').tooltip('NSFW-вариант кэшируется отдельно от SFW-моделей')
                     cache_search_quant = ui.select(['None', '8-bit', '4-bit'], value=cfg.get('search_quant_mode', 'None'), label='Квант').classes('w-24')
                 
                 chk_cache_aes = ui.checkbox('Оценка Эстетики', value=cfg.get('chk_cache_aes', True)).classes('text-md font-bold text-yellow-300')
@@ -5021,7 +5106,7 @@ async def index_page():
                         
                     chk_align_domains = ui.checkbox('Слияние Картинка ↔ Видео (Сдвиг ИИ-векторов)', value=cfg.get('chk_align_domains', True)).classes('text-sm text-purple-300 font-bold mb-2').tooltip('Устраняет системную разницу в понимании нейросетью фото и видео, заставляя их попадать в одни папки')
                         
-                    cluster_emb_model = ui.select(['Qwen/Qwen3-VL-Embedding-2B', 'Qwen/Qwen3-VL-Embedding-8B'], value=cfg.get('cluster_emb_model', 'Qwen/Qwen3-VL-Embedding-2B'), label='Модель (из которой брать вектора)').classes('w-full text-xs')
+                    cluster_emb_model = ui.select(ALL_EMBEDDING_MODELS, value=cfg.get('cluster_emb_model', 'Qwen/Qwen3-VL-Embedding-2B'), label='Модель (из которой брать вектора)').classes('w-full text-xs')
                     cluster_emb_size = ui.number('Разрешение при кэше', value=cfg.get('emb_size', 512), format='%.0f').classes('w-full')
 
                     with ui.expansion('Тонкие настройки ИИ-Инференса (Если файлов нет в БД)', icon='tune').classes('w-full bg-gray-800/50 rounded-lg border border-gray-700 mt-2'):
