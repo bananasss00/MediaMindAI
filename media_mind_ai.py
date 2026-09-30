@@ -1278,6 +1278,84 @@ try:
 except Exception:
     pass
 
+def _readahead_budget_bytes():
+    """RAM-бюджет префетча чтения в байтах (env MM_READAHEAD_MB, 0 = выключить).
+    Дефолт 384 МБ: читатель успевает убегать вперёд от декодеров, RAM стоит недорого."""
+    try:
+        mb = int(os.environ.get('MM_READAHEAD_MB', '384') or '384')
+    except Exception:
+        mb = 384
+    return max(0, mb) * 1024 * 1024
+
+class _FileBytesBuffer:
+    """Последовательный префетч байтов файлов в ограниченный RAM-буфер.
+    Зачем: на HDD десятки параллельных случайных чтений (по одному на декодерный
+    поток) превращаются в seek-шторм — диск отдаёт малую долю пропускной способности.
+    Здесь ОДИН фоновый поток читает файлы ПОДРЯД в отсортированном порядке путей
+    (они идут по директориям) — чтение почти последовательное, а декодеры берут
+    байты из RAM и вообще не трогают диск. Только изображения; видео (большие
+    файлы) читается декодером с диска как раньше. Файл, запрошенный декодером
+    до того, как его успел прочитать префетч, читается с диска (фолбэк)."""
+
+    def __init__(self, paths, budget_bytes, img_exts):
+        self._paths = [p for p in paths if os.path.splitext(p)[1].lower() in img_exts]
+        self._budget = max(0, int(budget_bytes))
+        self._buf = {}           # path -> bytes
+        self._consumed = set()   # пути, которые декодер уже запросил
+        self._bytes = 0
+        self._stopped = False
+        self._cond = threading.Condition()
+        self._thread = None
+
+    def start(self):
+        if self._budget <= 0 or not self._paths:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name='readahead-bytes')
+        self._thread.start()
+
+    def stop(self):
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+            self._buf.clear()
+            self._bytes = 0
+
+    def take(self, path):
+        """Декодер запрашивает байты пути: bytes, либо None (читать с диска как раньше)."""
+        with self._cond:
+            self._consumed.add(path)
+            data = self._buf.pop(path, None)
+            if data is not None:
+                self._bytes -= len(data)
+                self._cond.notify_all()
+            return data
+
+    def _run(self):
+        for p in self._paths:
+            if self._stopped: break
+            with self._cond:
+                if p in self._consumed: continue
+            try:
+                sz = os.path.getsize(p)
+            except Exception:
+                continue
+            if sz <= 0 or sz > self._budget // 2:
+                continue  # слишком большой файл — читается декодером напрямую
+            with self._cond:
+                while not self._stopped and self._bytes + sz > self._budget:
+                    self._cond.wait(timeout=0.5)
+                if self._stopped: break
+            try:
+                with open(p, 'rb') as f:
+                    data = f.read()
+            except Exception:
+                continue
+            with self._cond:
+                if self._stopped or p in self._consumed:
+                    continue  # декодер уже прочитал сам — не дублируем в RAM
+                self._buf[p] = data
+                self._bytes += len(data)
+
 class MediaCache:
     # Потолок RAM при включённом кэше декодированных медиа: при превышении вытесняются
     # самые старые записи (LRU) — иначе на большой библиотеке кэш растёт неограниченно
@@ -1326,14 +1404,16 @@ class MediaCache:
         new_h = max(patch_size, int(round((h * scale) / patch_size) * patch_size))
         return new_w, new_h
 
-    def get_image(self, path, max_dim):
+    def get_image(self, path, max_dim, data=None):
         cache_key = (path, max_dim)
         if self.enabled:
             cached = self._cache_fetch(cache_key)
             if cached is not None:
                 return self._decompress_img(cached) if self.compress else cached
         try:
-            image = Image.open(path)
+            # data: байты из префетч-буфера (HDD-дружелюбное чтение); None -> с диска.
+            # Декодирование (включая draft() для JPEG/MPO) идентично в обоих случаях.
+            image = Image.open(io.BytesIO(data)) if data is not None else Image.open(path)
             # JPEG/MPO: декод сразу в уменьшенном масштабе (DCT 1/2..1/8) — в 2-4 раза быстрее
             # распаковка и в разы меньше RAM на больших фото; итог всё равно приводится
             # к bucket-размеру, поэтому результаты моделей не меняются.
@@ -1866,7 +1946,8 @@ class SearchEngine:
         ext = os.path.splitext(file_path)[1].lower()
         size_val = self.emb_size if phase == 'embedding' else self.rerank_size
         if ext in SUPPORTED_IMAGES:
-            img = media_cache.get_image(file_path, size_val)
+            _buf = getattr(self, '_prefetch_buf', None)
+            img = media_cache.get_image(file_path, size_val, data=_buf.take(file_path) if _buf is not None else None)
             if img:
                 return img, f"{img.width}x{img.height}", 1
             return None, None, 0
@@ -1968,6 +2049,16 @@ class SearchEngine:
         import queue as _queue
         total = len(paths_list)
         _q = _queue.Queue(maxsize=2)
+        # HDD-дружелюбное чтение: один поток читает байты изображений ПОДРЯД (пути
+        # отсортированы по директориям) в RAM-буфер, декодеры берут их из памяти.
+        _budget = _readahead_budget_bytes()
+        _buf = None
+        if _budget > 0:
+            _buf = _FileBytesBuffer(paths_list, _budget, SUPPORTED_IMAGES)
+            self._prefetch_buf = _buf
+            _buf.start()
+            if _buf._paths:
+                self.log(f"Префетч чтения: {len(_buf._paths)} изображений подряд в RAM-буфер {_budget // (1024 * 1024)} МБ.")
 
         def _put(obj):
             while True:
@@ -2001,15 +2092,21 @@ class SearchEngine:
                 _put(None)
 
         threading.Thread(target=_producer, daemon=True, name='decode-pipeline').start()
-        while True:
-            item = _q.get()
-            if item is None or self.cancel_flag:
-                # Дренируем очередь, чтобы продюсер не завис на put
-                while True:
-                    try: _q.get_nowait()
-                    except Exception: break
-                break
-            yield item
+        try:
+            while True:
+                item = _q.get()
+                if item is None or self.cancel_flag:
+                    # Дренируем очередь, чтобы продюсер не завис на put
+                    while True:
+                        try: _q.get_nowait()
+                        except Exception: break
+                    break
+                yield item
+        finally:
+            # Буфер освобождаем при любом исходе: исчерпание, отмена, закрытие генератора.
+            if _buf is not None:
+                _buf.stop()
+                self._prefetch_buf = None
 
     def phase1_recall(self, dir_path, raw_query, query_input, top_k, emb_model_name, batch_size, allowed_exts):
         self.cancel_flag = False
