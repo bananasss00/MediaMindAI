@@ -1267,7 +1267,16 @@ class FilesCache:
 
 # Потоки декодирования в движках (PIL/PyAV отпускают GIL): 2 -> до 4 — GPU успевает больше.
 # RAM по-прежнему ограничена окном фьючерсов (batch*2), растёт только параллелизм распаковки.
+# Потоки декодирования: по умолчанию 2..4 (PIL/PyAV отпускают GIL). Можно ограничить вручную
+# переменной окружения MM_DEC_WORKERS (например, строка "set MM_DEC_WORKERS=2" в run.bat
+# перед запуском python), если во время индексации нужно освободить процессор другим задачам.
 _DEC_WORKERS = max(2, min(4, (os.cpu_count() or 4)))
+try:
+    _env_dec = int(os.environ.get('MM_DEC_WORKERS', '0') or '0')
+    if _env_dec > 0:
+        _DEC_WORKERS = max(1, min(16, _env_dec))
+except Exception:
+    pass
 
 class MediaCache:
     # Потолок RAM при включённом кэше декодированных медиа: при превышении вытесняются
@@ -1528,6 +1537,9 @@ class _SpeedMeter:
         self.t0 = time.monotonic()
         self.done = 0
         self._last_log = self.t0
+        self._phase_sec = {}     # фазы main-потока: 'инференс' (encode+синк .cpu()), 'БД'
+        self._batches = 0        # вызовов encode() было
+        self._batch_items = 0    # суммарно элементов в них (для среднего фактического батча)
 
     def tick(self, n=1):
         self.done += n
@@ -1538,7 +1550,38 @@ class _SpeedMeter:
             rate = self.done / el
             _r = f"{rate:.1f}" if rate < 100 else f"{rate:.0f}"
             _eta = _fmt_eta((self.total - self.done) * el / self.done) if self.total > self.done else "—"
-            state.add_log(f"⚡ {self.label}: {self.done}/{self.total} ({_r} {self.unit}/с, осталось ~{_eta})")
+            state.add_log(f"⚡ {self.label}: {self.done}/{self.total} ({_r} {self.unit}/с, осталось ~{_eta}){self._diag_tail()}")
+
+    def add_phase(self, name, seconds):
+        """Накопление времени фазы main-потока: 'инференс' = encode()+синк .cpu(),
+        'БД' = запись кэша. Позволяет в живом логе видеть, где реально уходит время."""
+        try: self._phase_sec[name] = self._phase_sec.get(name, 0.0) + max(0.0, float(seconds))
+        except Exception: pass
+
+    def add_batch(self, n_items):
+        """Учёт ФАКТИЧЕСКОГО размера батча: показывает, доходит ли batch_size из UI
+        до модели (раньше бакеты по точному размеру файла рвали батчи на куски)."""
+        try:
+            self._batches += 1
+            self._batch_items += max(1, int(n_items))
+        except Exception: pass
+
+    def _diag_tail(self):
+        """Хвост диагностики: ' | батч ~61 | инференс 74% · БД 5%'. Остаток до 100% -
+        ожидание декода/прочее: малая доля 'инференс' означает, что GPU НЕ является
+        узким местом и дальнейший рост батча скорость почти не изменит."""
+        try:
+            parts =[]
+            if self._batches:
+                parts.append(f"батч ~{max(1, round(self._batch_items / self._batches))}")
+            el = time.monotonic() - self.t0
+            if self._phase_sec and el > 0 and self.done:
+                for _name in ('инференс', 'БД'):
+                    if _name in self._phase_sec:
+                        parts.append(f"{_name} {min(100, round(100 * self._phase_sec[_name] / el))}%")
+            return (" | " + " · ".join(parts)) if parts else ""
+        except Exception:
+            return ""
 
     def suffix(self):
         """Хвост для строки статуса: ' | 23.4 файл/с | ~осталось 2:35'."""
@@ -1549,6 +1592,7 @@ class _SpeedMeter:
             s = f" | {rate:.1f} {self.unit}/с" if rate < 100 else f" | {rate:.0f} {self.unit}/с"
             if self.total > self.done:
                 s += f" | ~осталось {_fmt_eta((self.total - self.done) * el / self.done)}"
+            s += self._diag_tail()
             return s
         except Exception:
             return ""
@@ -1558,9 +1602,62 @@ class _SpeedMeter:
         if self.done and el > 0.5:
             rate = self.done / el
             _r = f"{rate:.1f}" if rate < 100 else f"{rate:.0f}"
-            state.add_log(f"{'⏹' if cancelled else '✅'} {self.label}: готово {self.done} за {_fmt_eta(el)} (средняя {_r} {self.unit}/с)")
+            _b = f", батч ~{max(1, round(self._batch_items / self._batches))}" if self._batches else ""
+            state.add_log(f"{'⏹' if cancelled else '✅'} {self.label}: готово {self.done} за {_fmt_eta(el)} (средняя {_r} {self.unit}/с{_b})")
 
 
+
+def _cuda_bf16_supported():
+    """bf16 реально ускоряет только на Ampere+ (sm_80+, RTX 30xx и новее). На GTX 10xx/16xx
+    и RTX 20xx bf16-ядра отсутствуют: PyTorch эмулирует их в разы медленнее fp32.
+    Для таких GPU нужен float16 (tensor cores на RTX 20xx+, fp16-ядра на GTX 16xx)."""
+    try:
+        if not torch.cuda.is_available(): return False
+        p = torch.cuda.get_device_properties(0)
+        return (p.major, p.minor) >= (8, 0)
+    except Exception:
+        return False
+
+def _cuda_fast_dtype():
+    """Оптимальный dtype инференса для текущего GPU: bfloat16 на Ampere+, иначе float16."""
+    return torch.bfloat16 if _cuda_bf16_supported() else torch.float16
+
+def _emb_batch_sort_key(item):
+    """Ключ сортировки элементов батча по площади: соседние размеры -> минимум padding'а
+    у VL-процессора с динамическим разрешением. Изображения (PIL) по (площадь, ширина),
+    затем видео-стеки {"video": (T,H,W,C)}, тексты - в конце списка."""
+    doc = item[1]
+    try:
+        if isinstance(doc, Image.Image):
+            return (0, doc.width * doc.height, doc.width)
+        if isinstance(doc, dict):
+            sh = doc.get('video').shape  # (T, H, W, C)
+            return (1, int(sh[1]) * int(sh[2]), int(sh[2]))
+    except Exception:
+        pass
+    return (2, 0, 0)
+
+def _flush_emb_batch(engine, model, cache_key, path_to_hash, c_paths, c_docs, meter=None):
+    """Кодирует один накопленный батч и пишет эмбеддинги в кэш (общая для build_cache).
+    Фазы замеряются в _SpeedMeter: 'инференс' - encode()+синхронный перенос .cpu(),
+    'БД' - save_image_features_batch. Если доля 'инференс' мала при большом батче -
+    узкое место в декоде/диске, а не в GPU."""
+    if not c_paths:
+        return
+    try:
+        _t = time.monotonic()
+        feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
+        if meter is not None: meter.add_phase('инференс', time.monotonic() - _t)
+        batch_rows =[]
+        for p, feats in zip(c_paths, feats_batch):
+            h = path_to_hash.get(p)
+            if h: batch_rows.append((h, feats))
+        _t = time.monotonic()
+        engine.db_cache.save_image_features_batch(cache_key, batch_rows)
+        if meter is not None:
+            meter.add_phase('БД', time.monotonic() - _t)
+            meter.add_batch(len(c_docs))
+    except Exception as e: engine.log(f"Ошибка батча эмбеддингов: {e}")
 
 # ==========================================
 # 2. ДВИЖОК ПОИСКА
@@ -1573,7 +1670,19 @@ class SearchEngine:
         self.db_cache = DatabaseCache()
         self.emb_matrix = EmbeddingMatrixCache(self.db_cache)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.model_kwargs = {"torch_dtype": torch.bfloat16, "attn_implementation": "sdpa"} if self.device == "cuda" else {}
+        if self.device == "cuda":
+            # bf16 только на Ampere+ (sm_80+); на старых GPU float16 в 2-4 раза быстрее bf16-эмуляции.
+            self.model_kwargs = {"torch_dtype": _cuda_fast_dtype(), "attn_implementation": "sdpa"}
+            try:
+                # TF32 ускоряет оставшиеся fp32-операции на Ampere+ (точность косинуса не страдает)
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                _p = torch.cuda.get_device_properties(0)
+                _dt = 'bfloat16' if self.model_kwargs["torch_dtype"] == torch.bfloat16 else 'float16'
+                self.log(f"GPU: {_p.name} (sm_{_p.major}{_p.minor}) | dtype моделей: {_dt} | attention: sdpa | TF32: on")
+            except Exception: pass
+        else:
+            self.model_kwargs = {}
         self.embedding_model = None
         self.current_emb_model_state = None
         self.rerank_model = None
@@ -1744,8 +1853,13 @@ class SearchEngine:
             if files_list:
                 all_gathered.extend(files_list)
                 
-        # Убираем дубли путей (на случай, если папки пересекаются)
-        all_gathered = list(set(all_gathered))
+        # Убираем дубли путей (на случай, если папки пересекаются) и СОРТИРУЕМ результат.
+        # ВАЖНО: list(set(...)) перемешивал пути ЗАНОВО при каждом запуске (рандомизация
+        # хешей строк в Python) — после рестарта сервера блоки кэширования собирались
+        # из ДРУГИХ файлов, и докэширование выглядело как "индексирование сначала".
+        # sorted() даёт детерминированный порядок: границы блоков совпадают между
+        # запусками, и кэширование продолжается ровно с того места, где остановилось.
+        all_gathered = sorted(set(all_gathered))
         return[f for f in all_gathered if f.lower().endswith(allowed_exts)]
 
     def _load_and_prep_file(self, file_path, phase='embedding'):
@@ -1793,6 +1907,10 @@ class SearchEngine:
             if h and h not in _existing:
                 paths_to_compute.append(fp)
                 
+        # Диагностика докэширования: видно ключ (модель + разрешение) и сколько файлов уже готово.
+        # Если после рестарта "уже в кэше 0" при ранее обработанной библиотеке — выбрана НЕ ТА
+        # модель (селект сбросился на базовую) или другое разрешение: ключ кэша другой.
+        self.log(f"Кэш эмбеддингов [{cache_key}]: уже в кэше {len(files_list) - len(paths_to_compute)} из {len(files_list)}, к обработке {len(paths_to_compute)}.")
         if not paths_to_compute or self.cancel_flag:
             self.log("Кэш эмбеддингов полностью актуален.")
             return
@@ -1806,43 +1924,40 @@ class SearchEngine:
         # Конвейер: следующий чанк декодируется в фоновом потоке, пока модель кодирует текущий —
         # GPU не простаивает в ожидании диска/PIL/PyAV между чанками.
         for buckets, _failed in self._iter_decoded_buckets(paths_to_compute, preload_chunk, 'embedding'):
+            # ФИКС СКОРОСТИ: раньше каждый size-bucket (файлы одного точного размера WxH)
+            # кодировался ОТДЕЛЬНЫМ вызовом encode(). При пёстрых aspect ratio чанк из сотен
+            # файлов распадался на десятки бакетов по 1-10 штук: batch_size=64 фактически
+            # работал как batch~5, и рост батча почти не ускорял индексацию. Теперь файлы
+            # чанка сливаются в один список и сортируются по площади (_emb_batch_sort_key):
+            # соседние размеры дают минимум padding'а у VL-процессора с динамическим
+            # разрешением, а encode() вызывается полными батчами до batch_size.
+            chunk_items =[]
             for size_key, items in buckets.items():
+                chunk_items.extend(items)
+            if len(chunk_items) > 1:
+                chunk_items.sort(key=_emb_batch_sort_key)
+
+            c_paths, c_docs, c_weight = [],[], 0
+            for path, doc, weight in chunk_items:
                 if self.cancel_flag: break
-                c_paths, c_docs, c_weight = [],[], 0
-
-                for path, doc, weight in items:
-                    if c_weight + weight > batch_size and len(c_docs) > 0:
-                        try:
-                            feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
-                            batch_rows =[]
-                            for p, feats in zip(c_paths, feats_batch):
-                                h = path_to_hash.get(p)
-                                if h: batch_rows.append((h, feats))
-                            self.db_cache.save_image_features_batch(cache_key, batch_rows)
-                        except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
-
-                        processed_count += len(c_paths)
-                        _meter.tick(len(c_paths))
-                        self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})..." + _meter.suffix())
-                        c_paths, c_docs, c_weight = [],[], 0
-
-                    c_paths.append(path)
-                    c_docs.append(doc)
-                    c_weight += weight
-
-                if len(c_docs) > 0 and not self.cancel_flag:
-                    try:
-                        feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
-                        batch_rows =[]
-                        for p, feats in zip(c_paths, feats_batch):
-                            h = path_to_hash.get(p)
-                            if h: batch_rows.append((h, feats))
-                        self.db_cache.save_image_features_batch(cache_key, batch_rows)
-                    except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
+                if c_weight + weight > batch_size and len(c_docs) > 0:
+                    _flush_emb_batch(self, model, cache_key, path_to_hash, c_paths, c_docs, _meter)
 
                     processed_count += len(c_paths)
                     _meter.tick(len(c_paths))
                     self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})..." + _meter.suffix())
+                    c_paths, c_docs, c_weight = [],[], 0
+
+                c_paths.append(path)
+                c_docs.append(doc)
+                c_weight += weight
+
+            if len(c_docs) > 0 and not self.cancel_flag:
+                _flush_emb_batch(self, model, cache_key, path_to_hash, c_paths, c_docs, _meter)
+
+                processed_count += len(c_paths)
+                _meter.tick(len(c_paths))
+                self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})..." + _meter.suffix())
 
         _meter.finish(cancelled=self.cancel_flag)
 
@@ -1987,6 +2102,28 @@ class SearchEngine:
         processed_count, total = 0, len(paths_needing_features)
         preload_chunk = max(64, batch_size * 4) 
         
+        # ФИКС СКОРОСТИ: слияние size-bucket'ов чанка в один список (сортировка по площади) —
+        # encode() получает полные батчи вместо обрезков по 1-10 файлов на каждый размер.
+        def _flush_batch(c_paths, c_docs):
+            try:
+                feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu().float()
+                X = feats_batch.numpy().astype(np.float32, copy=False)
+                norms = np.linalg.norm(X, axis=1, keepdims=True)
+                np.maximum(norms, 1e-08, out=norms)
+                sims_batch = (X / norms @ qn).astype(np.float32)
+                batch_rows, c_hashes, sims_to_save = [],[],[]
+                for p, feats, sim in zip(c_paths, feats_batch, sims_batch):
+                    h = path_to_hash.get(p)
+                    if h:
+                        batch_rows.append((h, feats))
+                        c_hashes.append(h)
+                        sim = float(sim)
+                        sims_to_save.append(sim)
+                        results_phase1.append((sim, p))
+                self.db_cache.save_image_features_batch(cache_key, batch_rows)
+                self.db_cache.save_query_sims(cache_key, raw_query, c_hashes, sims_to_save)
+            except Exception as e: self.log(f"Ошибка батча: {e}")
+
         # Конвейер: следующий чанк декодируется в фоновом потоке, пока модель кодирует текущий.
         for buckets, failed in self._iter_decoded_buckets(paths_needing_features, preload_chunk, 'embedding'):
             if failed:
@@ -1994,61 +2131,30 @@ class SearchEngine:
                     _fh = [path_to_hash[p] for p in failed if path_to_hash.get(p)]
                     if _fh: self.db_cache.save_query_sims(cache_key, raw_query, _fh, [0.0] * len(_fh))
                 except Exception: pass
+
+            chunk_items =[]
             for size_key, items in buckets.items():
+                chunk_items.extend(items)
+            if len(chunk_items) > 1:
+                chunk_items.sort(key=_emb_batch_sort_key)
+
+            c_paths, c_docs, c_weight = [],[], 0
+            for path, doc, weight in chunk_items:
                 if self.cancel_flag: break
-                c_paths, c_docs, c_weight = [],[], 0
-
-                for path, doc, weight in items:
-                    if c_weight + weight > batch_size and len(c_docs) > 0:
-                        try:
-                            feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu().float()
-                            X = feats_batch.numpy().astype(np.float32, copy=False)
-                            norms = np.linalg.norm(X, axis=1, keepdims=True)
-                            np.maximum(norms, 1e-08, out=norms)
-                            sims_batch = (X / norms @ qn).astype(np.float32)
-                            batch_rows, c_hashes, sims_to_save = [],[],[]
-                            for p, feats, sim in zip(c_paths, feats_batch, sims_batch):
-                                h = path_to_hash.get(p)
-                                if h:
-                                    batch_rows.append((h, feats))
-                                    c_hashes.append(h)
-                                    sim = float(sim)
-                                    sims_to_save.append(sim)
-                                    results_phase1.append((sim, p))
-                            self.db_cache.save_image_features_batch(cache_key, batch_rows)
-                            self.db_cache.save_query_sims(cache_key, raw_query, c_hashes, sims_to_save)
-                        except Exception as e: self.log(f"Ошибка батча: {e}")
-
-                        processed_count += len(c_paths)
-                        self.progress(0.1 + 0.7 * (processed_count / total), f"Инференс ({processed_count}/{total})...")
-                        c_paths, c_docs, c_weight = [],[], 0
-
-                    c_paths.append(path)
-                    c_docs.append(doc)
-                    c_weight += weight
-
-                if len(c_docs) > 0 and not self.cancel_flag:
-                    try:
-                        feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu().float()
-                        X = feats_batch.numpy().astype(np.float32, copy=False)
-                        norms = np.linalg.norm(X, axis=1, keepdims=True)
-                        np.maximum(norms, 1e-08, out=norms)
-                        sims_batch = (X / norms @ qn).astype(np.float32)
-                        batch_rows, c_hashes, sims_to_save = [],[],[]
-                        for p, feats, sim in zip(c_paths, feats_batch, sims_batch):
-                            h = path_to_hash.get(p)
-                            if h:
-                                batch_rows.append((h, feats))
-                                c_hashes.append(h)
-                                sim = float(sim)
-                                sims_to_save.append(sim)
-                                results_phase1.append((sim, p))
-                        self.db_cache.save_image_features_batch(cache_key, batch_rows)
-                        self.db_cache.save_query_sims(cache_key, raw_query, c_hashes, sims_to_save)
-                    except Exception as e: self.log(f"Ошибка батча (остаток): {e}")
-
+                if c_weight + weight > batch_size and len(c_docs) > 0:
+                    _flush_batch(c_paths, c_docs)
                     processed_count += len(c_paths)
                     self.progress(0.1 + 0.7 * (processed_count / total), f"Инференс ({processed_count}/{total})...")
+                    c_paths, c_docs, c_weight = [],[], 0
+
+                c_paths.append(path)
+                c_docs.append(doc)
+                c_weight += weight
+
+            if len(c_docs) > 0 and not self.cancel_flag:
+                _flush_batch(c_paths, c_docs)
+                processed_count += len(c_paths)
+                self.progress(0.1 + 0.7 * (processed_count / total), f"Инференс ({processed_count}/{total})...")
 
         results_phase1.sort(key=lambda x: x[0], reverse=True)
         return results_phase1[:top_k]
@@ -2110,7 +2216,7 @@ class AestheticEngine:
         self.se = search_engine
         self.db_cache = search_engine.db_cache
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.dtype = _cuda_fast_dtype() if self.device == "cuda" else torch.float32
         self.model = None
         self.preprocessor = None
         self.batch_size = 16
@@ -2335,7 +2441,7 @@ class NsfwEngine:
         self.se = search_engine
         self.db_cache = search_engine.db_cache
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.dtype = _cuda_fast_dtype() if self.device == "cuda" else torch.float32
         self.model = None
         self.processor = None
         self.current_model_name = None
@@ -6449,7 +6555,11 @@ async def index_page():
                         'chk_cache_tags': chk_cache_tags.value,
                         'search_quant_mode': cache_search_quant.value, 'aes_quant_mode': cache_aes_quant.value,
                         'nsfw_quant_mode': cache_nsfw_quant.value,
-                        'use_ram_compression': use_ram_compression.value, 'cache_chunk_size': cache_chunk_size.value
+                        'use_ram_compression': use_ram_compression.value, 'cache_chunk_size': cache_chunk_size.value,
+                        # Персист модели и тонких настроек: после рестарта селект модели не
+                        # сбрасывается молча на базовую (сброс = другой ключ кэша = переиндексация).
+                        'emb_model': emb_model_cache.value, 'emb_size': int(cache_max_dim.value),
+                        'video_frames': int(cache_video_frames.value), 'batch_size': int(cache_batch_size.value)
                     })
                     if not cache_dir.value: return ui.notify("Укажите папку!", type='warning')
                     
