@@ -310,6 +310,64 @@ def _recode_face_row(row):
     except Exception: pass
     return (h, idx, blob)
 
+# --- КОМПАКЦИЯ ТЕГОВ ---
+# Старый код сохранял в tags_cache ВСЕ теги модели с полной точностью float и пробелами в
+# JSON (~1 МБ на файл; реальный случай: 41222 строк -> ~47 ГБ). Компактный формат хранит
+# только значимые теги, вероятности округлены, JSON без пробелов.
+TAGS_KEEP_MIN_PROB = 0.05   # теги с вероятностью ниже — шум для поиска/кластеризации/вывода
+TAGS_KEEP_MAX = 800         # максимум тегов на один файл (топ по вероятности)
+
+def _compact_tags_dict(tags_dict):
+    """Фильтрует словарь тегов: prob >= TAGS_KEEP_MIN_PROB, максимум TAGS_KEEP_MAX штук,
+    вероятности округлены до 3 знаков, порядок — по убыванию вероятности."""
+    kept = []
+    for k, v in tags_dict.items():
+        try: fv = float(v)
+        except (TypeError, ValueError): continue
+        if fv >= TAGS_KEEP_MIN_PROB: kept.append((str(k), round(fv, 3)))
+    kept.sort(key=lambda x: x[1], reverse=True)
+    if len(kept) > TAGS_KEEP_MAX: kept = kept[:TAGS_KEEP_MAX]
+    return dict(kept)
+
+def _compact_tags_json(tags_dict):
+    return json.dumps(_compact_tags_dict(tags_dict), ensure_ascii=False, separators=(',', ':'))
+
+def _compact_tags_row(row):
+    """(model, hash, tags_json) -> компактный JSON. Строки <8 КБ (уже компактные) и не-JSON
+    копируются как есть — пересборка не падает и повторный вызов идемпотентен."""
+    model, h, txt = row
+    if not txt or len(txt) < 8192: return (model, h, txt)
+    try:
+        d = json.loads(txt)
+        if not isinstance(d, dict): return (model, h, txt)
+        return (model, h, _compact_tags_json(d))
+    except Exception:
+        return (model, h, txt)
+
+def _sample_avg_row_bytes(c, table, cols, samples=200):
+    """Честная оценка среднего размера строки: точечные чтения rowid, размазанные по всей
+    таблице (первые N строк могут быть нерепрезентативны — реальный случай: оценка 571 МБ
+    по началу tags_cache при фактических ~47 ГБ). 0.0 для пустой/отсутствующей таблицы."""
+    try:
+        size_expr = '+'.join(f"LENGTH(COALESCE({col},x''))" for col in cols) or '0'
+        c.execute(f"SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM {table}")
+        row = c.fetchone()
+        if not row: return 0.0
+        n, lo, hi = row
+        if not n or lo is None or hi is None: return 0.0
+        if n <= samples:
+            c.execute(f"SELECT AVG({size_expr}+40) FROM {table}")
+            r = c.fetchone()
+            return float(r[0] or 0) if r else 0.0
+        step = max(1, (hi - lo) // (samples - 1))
+        rowids = list(range(lo, hi + 1, step))[:samples]
+        ph = ','.join('?' * len(rowids))
+        c.execute(f"SELECT AVG({size_expr}+40) FROM (SELECT {', '.join(cols)} FROM {table} WHERE rowid IN ({ph}))", rowids)
+        r = c.fetchone()
+        return float(r[0] or 0) if r and r[0] else 0.0
+    except Exception:
+        return 0.0
+
 # Таблица для векторного popcount по 64-битным значениям (работает на любой версии NumPy)
 _POPCNT_LUT = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
 
@@ -495,13 +553,15 @@ class DatabaseCache:
 
     def save_tags(self, model_name, file_hash, tags_dict):
         c = self.conn.cursor()
-        c.execute("INSERT OR REPLACE INTO tags_cache (model, hash, tags) VALUES (?, ?, ?)", (model_name, file_hash, json.dumps(tags_dict)))
+        # Компакция при записи (топ-теги, округление, JSON без пробелов) — иначе база
+        # снова распухнет: старый код писал весь словарь модели (~1 МБ JSON на файл)
+        c.execute("INSERT OR REPLACE INTO tags_cache (model, hash, tags) VALUES (?, ?, ?)", (model_name, file_hash, _compact_tags_json(tags_dict)))
         self.conn.commit()
 
     def save_tags_batch(self, batch_data):
         if not batch_data: return
         c = self.conn.cursor()
-        c.executemany("INSERT OR REPLACE INTO tags_cache (model, hash, tags) VALUES (?, ?, ?)",[(m, h, json.dumps(t)) for m, h, t in batch_data])
+        c.executemany("INSERT OR REPLACE INTO tags_cache (model, hash, tags) VALUES (?, ?, ?)",[(m, h, _compact_tags_json(t)) for m, h, t in batch_data])
         self.conn.commit()
 
     # --- Face ---
@@ -780,24 +840,42 @@ class DatabaseCache:
         pickle сериализует storage всего батча (мегабайты на строку вместо ~8 КБ). Пересборка
         перезаписывает эмбеддинги и лица сырыми float32-байтами и физически сжимает файл в десятки раз."""
         try:
-            if load_config().get('emb_blob_v2'): return
+            cfg = load_config()
             c = self.conn.cursor()
-            has_bloat = False
-            for probe in ("SELECT 1 FROM emb_cache WHERE substr(features,1,2)=x'504B' LIMIT 1",
-                          "SELECT 1 FROM face_cache WHERE substr(embedding,1,2)=x'504B' LIMIT 1"):
+            emb_bloat = False
+            if not cfg.get('emb_blob_v2'):
+                for probe in ("SELECT 1 FROM emb_cache WHERE substr(features,1,2)=x'504B' LIMIT 1",
+                              "SELECT 1 FROM face_cache WHERE substr(embedding,1,2)=x'504B' LIMIT 1"):
+                    try:
+                        c.execute(probe)
+                        if c.fetchone() is not None:
+                            emb_bloat = True; break
+                    except sqlite3.Error: continue
+            # Распухший tags_cache: старый код писал ВСЕ теги модели с полной точностью float
+            # (~1 МБ JSON на файл, реальный случай 41к строк -> ~47 ГБ). После компакции строка
+            # занимает единицы-десятки КБ, поэтому средняя строка >64 КБ однозначно означает
+            # старый формат. Отдельный флаг tags_compact_v3 — чтобы пересборка сработала и
+            # тогда, когда emb_blob_v2 уже установлен (база после прошлой пересборки).
+            tags_bloat = False
+            if not cfg.get('tags_compact_v3'):
                 try:
-                    c.execute(probe)
-                    if c.fetchone() is not None:
-                        has_bloat = True; break
-                except sqlite3.Error: continue
-            if not has_bloat:
-                save_config({'emb_blob_v2': True})
+                    c.execute("PRAGMA table_info(tags_cache)")
+                    tcols = [r[1] for r in c.fetchall()]
+                    if tcols:
+                        avg_tags = _sample_avg_row_bytes(c, 'tags_cache', tcols)
+                        if avg_tags > 64 * 1024: tags_bloat = True
+                except sqlite3.Error: pass
+            if not emb_bloat and not tags_bloat:
+                save_config({'emb_blob_v2': True, 'tags_compact_v3': True})
                 return
             old_size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
-            msg = f"🚀 Обнаружена распухшая база ({old_size / (1024**3):.1f} ГБ, старый формат эмбеддингов). Запущена фоновая пересборка — НЕ запускайте задачи до её завершения."
+            reasons = []
+            if emb_bloat: reasons.append("старый формат эмбеддингов")
+            if tags_bloat: reasons.append("распухший tags_cache")
+            msg = f"🚀 Обнаружена распухшая база ({old_size / (1024**3):.1f} ГБ: {'; '.join(reasons)}). Запущена фоновая пересборка — НЕ запускайте задачи до её завершения."
             print(msg); state.add_log(msg)
             self._rebuild_database()
-            save_config({'emb_blob_v2': True})
+            save_config({'emb_blob_v2': True, 'tags_compact_v3': True})
             new_size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
             msg = f"✅ Пересборка БД завершена: {old_size / (1024**3):.1f} ГБ -> {new_size / (1024**2):.0f} МБ."
             print(msg); state.add_log(msg)
@@ -823,7 +901,8 @@ class DatabaseCache:
     def _rebuild_database(self):
         """Строит компактную копию БД в новом файле, проверяет целостность и подменяет старый файл.
         emb_cache и face_cache перекодируются из старых torch.save-блобов в сырые float32-байты;
-        битый блоб копируется как есть (число строк сохраняется, пересборка не прерывается).
+        tags_cache компактируется (топ-теги вместо всего словаря модели, ~1 МБ -> единицы КБ);
+        битая строка копируется как есть (число строк сохраняется, пересборка не прерывается).
         sim_cache/rerank_cache_v2 переносятся пустыми (история поиска пересчитается автоматически)."""
         new_path = self.db_path + '.new'
         bak_path = self.db_path + '.bak'
@@ -862,11 +941,10 @@ class DatabaseCache:
             conn.commit()
 
             # Сводка по размерам: сразу видно, какая таблица съедает гигабайты.
-            # Средний размер строки — по выборке до 500 строк (полное сканирование блобов
-            # на десятки ГБ заняло бы минуты). Пустые таблицы ПРОПУСКАЕМ: раньше
-            # c.fetchone()[0] на пустой rerank_cache_v2 возвращал None и ронял ВСЮ
-            # пересборку ('NoneType' object is not subscriptable), т.к. except ловил
-            # только sqlite3.Error, а не TypeError.
+            # Средний размер строки — точечная выборка по rowid со ВСЕЙ таблицы: первые 500
+            # строк лгут (tags_cache показывал 571 МБ при реальных ~47 ГБ). Пустые таблицы
+            # ПРОПУСКАЕМ: раньше c.fetchone()[0] на пустой rerank_cache_v2 ронял ВСЮ
+            # пересборку ('NoneType' object is not subscriptable).
             for t in ('emb_cache', 'face_cache', 'sim_cache', 'rerank_cache_v2', 'files', 'phash_cache', 'aes_cache', 'nsfw_cache', 'tags_cache'):
                 try:
                     c.execute(f"PRAGMA table_info({t})")
@@ -875,17 +953,15 @@ class DatabaseCache:
                     c.execute(f"SELECT COUNT(*) FROM {t}")
                     n = c.fetchone()[0] or 0
                     if not n: continue
-                    size_expr = '+'.join(f"LENGTH(COALESCE({col},x''))" for col in cols) or '0'
-                    c.execute(f"SELECT AVG({size_expr}+40) FROM (SELECT {', '.join(cols)} FROM {t} LIMIT 500)")
-                    row = c.fetchone()
-                    avg = (row[0] if row else 0) or 0
+                    avg = _sample_avg_row_bytes(c, t, cols)
                     if avg:
-                        msg = f"   • {t}: {n} строк, ~{_human_size(avg * n)} всего (оценка по выборке)"
+                        msg = f"   • {t}: {n} строк, ~{_human_size(avg * n)} всего (оценка)"
                         print(msg); state.add_log(msg)
                 except Exception: pass
 
-            # Малые таблицы копируем как есть (по одной — чтобы в логе было видно, где задержка)
-            for t in ('files', 'phash_cache', 'aes_cache', 'nsfw_cache', 'tags_cache'):
+            # Малые таблицы копируем как есть (по одной — чтобы в логе было видно, где задержка).
+            # tags_cache сюда НЕ входит: он переносится ниже с компакцией (случай ~47 ГБ старых тегов).
+            for t in ('files', 'phash_cache', 'aes_cache', 'nsfw_cache'):
                 c.execute(f"INSERT INTO compact.{t} SELECT * FROM {t}")
                 conn.commit()
 
@@ -896,6 +972,9 @@ class DatabaseCache:
                     # face_cache: маленький чанк — старые блобы лиц могут весить МБ каждая
                     # (тот же баг storage-среза батча), большой чанк = гигабайты RAM
                     ('face_cache', 'hash, face_idx, embedding', 200, _recode_face_row, 'лица'),
+                    # tags_cache: маленький чанк — старые JSON-теги весят ~1 МБ на строку,
+                    # а распарсенный dict занимает в RAM в 2-3 раза больше текста
+                    ('tags_cache', 'model, hash, tags', 100, _compact_tags_row, 'теги'),
                     ('emb_cache', 'model, hash, features', 500, _recode_feature_row, 'эмбеддинги'),
                 ):
                     c.execute(f"SELECT COUNT(*) FROM {t}")
@@ -2013,12 +2092,32 @@ class FaceEngine:
             
         if self.app is None:
             self.se._unload_rerank_model()
+            # Провайдеры — по установленной сборке onnxruntime, а не по флагу torch
+            try:
+                import onnxruntime as _rt
+                self.providers = _ort_preferred_providers(_rt)
+                if self.providers and self.providers[0] != 'CPUExecutionProvider':
+                    self.device = "cuda"
+            except Exception:
+                pass
+            _ort_setup_cuda_dlls()
             state.add_log(f"Загрузка InsightFace (buffalo_l) на {self.device}...")
             model_dir = os.path.join(current_dir, "models", "insightface")
             os.makedirs(model_dir, exist_ok=True)
             # Внимание: insightface сам создаст внутри подпапку models/buffalo_l
             self.app = FaceAnalysis(name='buffalo_l', root=model_dir, providers=self.providers)
             self.app.prepare(ctx_id=0 if self.device == "cuda" else -1, det_size=(640, 640))
+            # Проверка факта: insightface мог МОЛЧА сесть на CPU (ORT без CUDA)
+            try:
+                _provs = []
+                for _m in self.app.models.values():
+                    if hasattr(_m, 'session') and getattr(_m, 'session', None) is not None:
+                        _provs = _m.session.get_providers()
+                        break
+                if _provs and _provs[0] == 'CPUExecutionProvider':
+                    _log_cpu_provider_warning("InsightFace (распознавание лиц)")
+            except Exception:
+                pass
 
     def unload(self):
         if self.app is not None:
@@ -2132,6 +2231,187 @@ class FaceEngine:
                 batch_paths =[]
 
 # --- ДВИЖОК ТЕГИРОВАНИЯ DANBOORU ---
+# --- ONNXRUNTIME: ЧЕСТНЫЙ ВЫБОР GPU-ПРОВАЙДЕРА ---
+# GPU у onnxruntime НЕ зависит от torch: у ORT своя сборка (onnxruntime = CPU-only,
+# onnxruntime-gpu = CUDA, onnxruntime-directml = DirectML). ORT при этом МОЛЧА садится
+# на CPU, если запрошенный провайдер не поднялся — поэтому факт проверяем через
+# session.get_providers() и сообщаем пользователю причину и способ исправления.
+
+def _ort_setup_cuda_dlls():
+    """Windows: регистрирует папки с CUDA/cuDNN DLL, чтобы onnxruntime-gpu их нашёл:
+    1) torch/lib — DLL из поставки PyTorch с CUDA;
+    2) site-packages/nvidia/<компонент>/bin|lib — DLL из pip-пакетов NVIDIA
+       (nvidia-cublas-cu12, nvidia-cudnn-cu12, ...). Нужно, когда мажорная версия CUDA
+       у ORT (обычно 12) отличается от версии PyTorch (например cu130): тогда torch/lib
+       бесполезен, а DLL CUDA 12 ставятся отдельными pip-пакетами.
+    Возвращает список зарегистрированных папок."""
+    added = []
+    if hasattr(os, 'add_dll_directory'):
+        dirs = []
+        try:
+            _torch_lib = os.path.join(os.path.dirname(torch.__file__), 'lib')
+            if os.path.isdir(_torch_lib):
+                dirs.append(_torch_lib)
+        except Exception:
+            pass
+        try:
+            _sp = os.path.dirname(os.path.dirname(os.path.abspath(torch.__file__)))
+            _nv = os.path.join(_sp, 'nvidia')
+            if os.path.isdir(_nv):
+                for _comp in sorted(os.listdir(_nv)):
+                    for _sub in ('bin', 'lib'):
+                        _d = os.path.join(_nv, _comp, _sub)
+                        if os.path.isdir(_d):
+                            dirs.append(_d)
+        except Exception:
+            pass
+        for _d in dirs:
+            try:
+                os.add_dll_directory(_d)
+                added.append(_d)
+            except Exception:
+                pass
+    return added
+
+def _ort_preferred_providers(rt):
+    """Провайдеры по тому, что реально собрано в установленном onnxruntime:
+    CUDA -> DirectML -> CPU."""
+    try:
+        avail = list(rt.get_available_providers())
+    except Exception:
+        avail = []
+    wanted = []
+    if 'CUDAExecutionProvider' in avail: wanted.append('CUDAExecutionProvider')
+    elif 'DmlExecutionProvider' in avail: wanted.append('DmlExecutionProvider')
+    wanted.append('CPUExecutionProvider')
+    return wanted
+
+# Недостающая DLL -> pip-пакет, который её содержит (Windows-колёса есть у всех)
+_CUDA12_DLL_HINT = [
+    ('cublaslt64_12', 'nvidia-cublas-cu12'),
+    ('cublas64_12', 'nvidia-cublas-cu12'),
+    ('cudart64_12', 'nvidia-cuda-runtime-cu12'),
+    ('nvrtc64', 'nvidia-cuda-nvrtc-cu12'),
+    ('cudnn', 'nvidia-cudnn-cu12'),
+    ('cufft', 'nvidia-cufft-cu12'),
+    ('curand', 'nvidia-curand-cu12'),
+    ('cusolver', 'nvidia-cusolver-cu12'),
+    ('cusparse', 'nvidia-cusparse-cu12'),
+    ('msvcp140', 'Microsoft Visual C++ Redistributable (aka.ms/vs/17/release/vc_redist.x64.exe)'),
+    ('vcruntime140', 'Microsoft Visual C++ Redistributable (aka.ms/vs/17/release/vc_redist.x64.exe)'),
+]
+
+def _missing_dll_from_log(text):
+    """Вытаскивает имя недостающей DLL из ошибки ORT вида:
+    Error loading "...onnxruntime_providers_cuda.dll" which depends on
+    "cublasLt64_12.dll" which is missing. (Error 126)"""
+    try:
+        import re
+        m = re.search(r'depends on\s+"([A-Za-z0-9_\-]+\.dll)"', text or '')
+        if not m:
+            m = re.search(r'Could not (?:load|find)\s+"?([A-Za-z0-9_\-]+\.dll)', text or '')
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+def _dll_hint(dll):
+    if not dll:
+        return None
+    _low = dll.lower()
+    for _prefix, _pkg in _CUDA12_DLL_HINT:
+        if _low.startswith(_prefix):
+            return _pkg
+    return None
+
+def _capture_native_stderr(fn, out):
+    """Выполняет fn(), перехватывая нативный stderr (ORT пишет ошибки загрузки DLL
+    в std::cerr, минуя Python). Захваченный текст кладёт в out (список)."""
+    if os.name != 'nt':
+        try:
+            r = fn()
+            out.append('')
+            return r
+        except Exception:
+            out.append('')
+            raise
+    import tempfile
+    _tmp = tempfile.TemporaryFile(mode='w+b')
+    _old = os.dup(2)
+    try:
+        os.dup2(_tmp.fileno(), 2)
+        r = fn()
+    finally:
+        os.dup2(_old, 2)
+        os.close(_old)
+        _tmp.seek(0)
+        out.append(_tmp.read().decode('utf-8', errors='replace'))
+        _tmp.close()
+    return r
+
+def _log_cpu_provider_warning(what):
+    state.add_log(f"⚠️ {what}: РАБОТАЕТ НА CPU — GPU-ускорения НЕТ!")
+    state.add_log("   Вариант 1 (рекомендую): доустановить DLL CUDA 12 pip-пакетами NVIDIA:")
+    state.add_log("   pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cusolver-cu12 nvidia-cusparse-cu12")
+    state.add_log("   (программа сама найдёт эти DLL, PATH менять не нужно; после установки — перезапуск)")
+    state.add_log("   Вариант 2 (если первый не помог): pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml && pip install onnxruntime-directml — GPU через DirectML, без CUDA DLL.")
+
+def _log_cuda_dll_inventory():
+    """При сбое GPU-провайдера: какие CUDA/cuDNN DLL реально видны (torch/lib и pip-NVIDIA)."""
+    try:
+        _found = []
+        _tlib = os.path.join(os.path.dirname(torch.__file__), 'lib')
+        if os.path.isdir(_tlib):
+            _found += [f"torch/lib: {', '.join(sorted(f for f in os.listdir(_tlib) if any(k in f.lower() for k in ('cudart', 'cublas', 'cudnn', 'cufft')))[:6]) or 'нет CUDA DLL'}"]
+        try:
+            _nv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(torch.__file__))), 'nvidia')
+            if os.path.isdir(_nv):
+                _nvdirs = sorted(c for c in os.listdir(_nv) if os.path.isdir(os.path.join(_nv, c, 'bin')) or os.path.isdir(os.path.join(_nv, c, 'lib')))
+                if _nvdirs:
+                    _found.append(f"pip nvidia: {_nvdirs}")
+                else:
+                    _found.append("pip nvidia: пакетов нет")
+        except Exception:
+            pass
+        state.add_log("   " + " | ".join(_found))
+    except Exception:
+        pass
+
+def _ort_create_session(rt, onnx_path, what):
+    """Создаёт InferenceSession с ГАРАНТИРОВАННОЙ проверкой GPU.
+    Сначала СТРОГАЯ сессия только с GPU-провайдером: если CUDA/cuDNN DLL не находятся,
+    ORT в этом режиме падает с настоящей причиной (в мягком режиме он молча подменяет
+    провайдер на CPU, и причину не узнать). Успех -> ✅ и сессия на GPU.
+    Неудача -> имя недостающей DLL + pip-пакет + инструкции + CPU-фолбэк."""
+    wanted = _ort_preferred_providers(rt)
+    if len(wanted) == 1:
+        # Сборка ORT только с CPU — создаём как есть, без предупреждений
+        return rt.InferenceSession(onnx_path, providers=wanted)
+    gpu_ep = wanted[0]
+    _cap = []
+    try:
+        session = _capture_native_stderr(lambda: rt.InferenceSession(onnx_path, providers=[gpu_ep]), _cap)
+    except Exception as _e:
+        _native = _cap[0] if _cap else ''
+        _dll = _missing_dll_from_log(_native) or _missing_dll_from_log(str(_e))
+        state.add_log(f"⚠️ {what}: GPU-провайдер {gpu_ep} НЕ инициализировался!")
+        if _dll:
+            _pkg = _dll_hint(_dll)
+            state.add_log(f"   Не найдена DLL: {_dll}" + (f"  ->  ставится пакетом: pip install {_pkg}" if _pkg else ""))
+        else:
+            state.add_log(f"   Причина от ORT: {(str(_e).strip() or _native.strip())[:300]}")
+        _log_cuda_dll_inventory()
+        _log_cpu_provider_warning(what)
+        try:
+            return rt.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+        except Exception:
+            raise
+    if (session.get_providers() or [''])[0] != gpu_ep:
+        # редкий случай: строгий режим всё равно тихо вернул CPU
+        _log_cpu_provider_warning(what)
+        return session
+    state.add_log(f"✅ {what}: используется GPU ({gpu_ep})")
+    return session
+
 class TagEngine:
     def __init__(self, search_engine):
         self.se = search_engine
@@ -2151,7 +2431,7 @@ class TagEngine:
 
         self.unload()
         self.se._unload_rerank_model()
-        state.add_log(f"Загрузка Tag-модели {model_repo} на {self.device}...")
+        state.add_log(f"Загрузка Tag-модели {model_repo}...")
         
         try:
             import onnxruntime as rt
@@ -2331,8 +2611,9 @@ class TagEngine:
             except Exception:
                 raise Exception(f"Не удалось скачать ONNX модель из репозитория {model_repo}")
 
-        providers =['CUDAExecutionProvider', 'CPUExecutionProvider'] if self.device == "cuda" else['CPUExecutionProvider']
-        self.session = rt.InferenceSession(onnx_path, providers=providers)
+        _ort_setup_cuda_dlls()
+        self.session = _ort_create_session(rt, onnx_path, "Tag-модель")
+        self.device = "cuda" if (self.session.get_providers() or [''])[0] != 'CPUExecutionProvider' else "cpu"
         self.model_name = model_repo
 
         # Динамическое определение размера входа (NCHW или NHWC)
@@ -2404,25 +2685,40 @@ class TagEngine:
                 state.add_log(f"⚠️ Ошибка инференса тегов: {e}")
                 self.db_cache.save_tags_batch([(cache_key, path_to_hash.get(p), {}) for p in paths if path_to_hash.get(p)])
 
-        # Обработка фото (Только меняем save_tags на использование хеша)
+        # Обработка фото: декодирование изображений идёт в фоновых потоках (окно 2 батча),
+        # поэтому GPU не простаивает в ожидании диска/PIL между батчами.
         batch_images, batch_paths = [],[]
-        for i, img_path in enumerate(images_to_process):
-            if not state.is_processing: break
-            state.status_text = f"Теги фото: {Path(img_path).name} ({i+1}/{len(images_to_process)})"
-            try:
-                image = media_cache.get_image(img_path, self.target_size)
+        _total = max(1, len(images_to_process))
+        _done_count = 0
+        _todo = iter(images_to_process)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+            _futures = deque()
+            def _refill():
+                # Держим в полёте не больше 2 батчей декодирований — RAM-безопасно
+                while len(_futures) < self.batch_size * 2 and state.is_processing:
+                    try: _p = next(_todo)
+                    except StopIteration: return
+                    _futures.append((_p, _pool.submit(media_cache.get_image, _p, self.target_size)))
+            _refill()
+            while _futures and state.is_processing:
+                img_path, _fut = _futures.popleft()
+                _refill()
+                _done_count += 1
+                state.status_text = f"Теги фото: {Path(img_path).name} ({_done_count}/{len(images_to_process)})"
+                try:
+                    image = _fut.result()
+                except Exception:
+                    image = None
                 if image:
                     batch_images.append(image)
                     batch_paths.append(img_path)
                 else:
                     if path_to_hash.get(img_path): self.db_cache.save_tags(cache_key, path_to_hash[img_path], {})
-            except Exception as e:
-                if path_to_hash.get(img_path): self.db_cache.save_tags(cache_key, path_to_hash[img_path], {})
 
-            if len(batch_images) >= self.batch_size or (i == len(images_to_process) - 1 and batch_images):
-                state.progress = (i + 1) / max(1, len(images_to_process))
-                process_batch(batch_images, batch_paths)
-                batch_images, batch_paths =[],[]
+                if len(batch_images) >= self.batch_size or (not _futures and batch_images):
+                    state.progress = _done_count / _total
+                    process_batch(batch_images, batch_paths)
+                    batch_images, batch_paths =[],[]
 
         # --- ОБРАБОТКА ВИДЕО ---
         batch_images, batch_frame_counts, batch_paths = [], [],[]
@@ -2924,6 +3220,38 @@ face_engine = FaceEngine(search_engine)
 tag_engine = TagEngine(search_engine)
 dupes_engine = DuplicatesEngine(search_engine)
 cluster_engine = ClusteringEngine(search_engine)
+
+def _log_gpu_environment():
+    """Диагностика GPU при старте: сразу видно, почему программа может работать на CPU."""
+    try:
+        if torch.cuda.is_available():
+            _p = torch.cuda.get_device_properties(0)
+            state.add_log(f"✅ GPU: {_p.name}, {_p.total_memory / (1024**3):.0f} ГБ VRAM | CUDA {torch.version.cuda} | torch {torch.__version__}")
+        else:
+            _cuda_build = getattr(torch.version, 'cuda', None)
+            if _cuda_build:
+                state.add_log(f"⚠️ CUDA-сборка torch есть ({_cuda_build}), но GPU не обнаружен: проверьте драйвер NVIDIA (nvidia-smi).")
+            else:
+                state.add_log(f"⚠️ Установлен CPU-вариант PyTorch ({torch.__version__}) — эмбеддинги/NSFW/эстетика будут на CPU!")
+                state.add_log("   Исправление: pip uninstall -y torch && pip install torch --index-url https://download.pytorch.org/whl/cu121")
+    except Exception:
+        pass
+    try:
+        import onnxruntime as _rt
+        _provs = _rt.get_available_providers()
+        if 'CUDAExecutionProvider' in _provs:
+            state.add_log(f"✅ onnxruntime {_rt.__version__}: GPU-провайдер доступен (тегирование/лица на GPU).")
+        elif 'DmlExecutionProvider' in _provs:
+            state.add_log(f"✅ onnxruntime {_rt.__version__}: доступен DirectML (тегирование/лица на GPU через DML).")
+        else:
+            state.add_log(f"⚠️ onnxruntime {_rt.__version__} БЕЗ поддержки GPU ({', '.join(map(str, _provs))}) — тегирование и лица будут МЕДЛЕННЫМИ на CPU!")
+            state.add_log("   Исправление: pip uninstall -y onnxruntime onnxruntime-directml && pip install onnxruntime-gpu")
+    except ImportError:
+        state.add_log("⚠️ onnxruntime не установлен (нужен для тегирования и лиц): pip install onnxruntime-gpu")
+    except Exception:
+        pass
+
+_log_gpu_environment()
 
 def open_file_native(filepath):
     try: os.startfile(filepath) if os.name == 'nt' else subprocess.call(('xdg-open', filepath))
