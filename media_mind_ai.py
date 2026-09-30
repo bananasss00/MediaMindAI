@@ -32,6 +32,7 @@ except ImportError:
 try:
     from sklearn.cluster import KMeans, DBSCAN
     from sklearn.preprocessing import normalize
+    from sklearn.decomposition import PCA
     SKLEARN_AVAILABLE = True
 except ImportError:
     SKLEARN_AVAILABLE = False
@@ -189,7 +190,9 @@ def read_thumb(file_path: str):
     thumb_path = os.path.join(THUMB_CACHE_DIR, f"{path_hash}.jpg")
 
     if os.path.exists(thumb_path):
-        return FileResponse(thumb_path)
+        # Имя миниатюры детерминировано (md5 пути) — кэшируем в браузере навсегда:
+        # повторные рендеры галерей не порождают сетевых запросов
+        return FileResponse(thumb_path, headers={'Cache-Control': 'public, max-age=31536000, immutable'})
 
     ext = os.path.splitext(clean_path)[1].lower()
     try:
@@ -222,9 +225,9 @@ def read_thumb(file_path: str):
                         img.thumbnail((300, 300))
                         img.convert('RGB').save(thumb_path, format="JPEG", quality=80)
         if os.path.exists(thumb_path):
-            return FileResponse(thumb_path)
+            return FileResponse(thumb_path, headers={'Cache-Control': 'public, max-age=31536000, immutable'})
     except: pass
-    return Response(status_code=404)
+    return Response(status_code=404, headers={'Cache-Control': 'public, max-age=60'})
 
 # ==========================================
 # 1. БАЗЫ ДАННЫХ И КЭШ
@@ -3095,15 +3098,38 @@ class ClusteringEngine:
                 # Повторная нормализация после сдвига
                 X = normalize(X)
 
+        # --- ОПТИМИЗАЦИЯ КЛАСТЕРИЗАЦИИ (скорость) ---
+        # Эмбеддинги обычно 512-768-мерные: KMeans стоит O(n*k*d) на итерацию, DBSCAN
+        # O(n^2*d) — оба линейны по размерности d. PCA до 64 компонент сохраняет
+        # кластерную структуру (это главные оси дисперсии), но ускоряет в 8-12 раз.
+        # Векторы ре-нормализуются, поэтому масштаб расстояний (и eps для DBSCAN)
+        # остаётся в привычном диапазоне [0..2].
+        X_fit = X
+        if X.shape[1] > 64 and X.shape[0] > 64:
+            _n_comp = min(64, X.shape[0] - 1)
+            state.add_log(f"Снижение размерности (PCA): {X.shape[1]} -> {_n_comp} компонент...")
+            try:
+                _pca_t0 = time.time()
+                X_fit = PCA(n_components=_n_comp, svd_solver='randomized', random_state=42).fit_transform(X)
+                X_fit = normalize(X_fit).astype(np.float32, copy=False)
+                state.add_log(f"PCA завершен за {time.time() - _pca_t0:.1f} сек.")
+            except Exception as _pe:
+                state.add_log(f"⚠️ PCA не удался ({_pe}), кластеризация в исходной размерности.")
+                X_fit = X
+
         state.add_log(f"Запуск алгоритма {algo}...")
+        _cl_t0 = time.time()
 
         if algo == 'K-Means':
             n_c = min(n_clusters, len(X))
             model = KMeans(n_clusters=n_c, random_state=42, n_init='auto')
-            labels = model.fit_predict(X)
+            labels = model.fit_predict(X_fit)
         else:
-            model = DBSCAN(eps=eps, min_samples=2, metric='euclidean')
-            labels = model.fit_predict(X)
+            # brute: прямое BLAS-вычисление расстояний; деревья (auto может выбрать
+            # ball_tree) на многомерных эмбеддингах деградируют и работают МЕДЛЕННЕЕ перебора
+            model = DBSCAN(eps=eps, min_samples=2, metric='euclidean', algorithm='brute', n_jobs=-1)
+            labels = model.fit_predict(X_fit)
+            state.add_log(f"{algo} завершен за {time.time() - _cl_t0:.1f} сек.")
 
         state.add_log("Кластеризация завершена. Генерация названий папок на основе тегов...")
         
@@ -4316,6 +4342,7 @@ async def index_page():
                 start_idx = (state.search_page - 1) * ITEMS_PER_PAGE
                 page_items = filtered_results[start_idx : start_idx + ITEMS_PER_PAGE]
                 all_paths =[p for s, p in filtered_results]
+                _path_idx = {p: i for i, p in enumerate(all_paths)}
 
                 if not page_items:
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
@@ -4323,7 +4350,7 @@ async def index_page():
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
                     for score, path in page_items:
                         safe_path = urllib.parse.quote(path)
-                        global_index = all_paths.index(path)
+                        global_index = _path_idx[path]
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-blue-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -4421,6 +4448,7 @@ async def index_page():
                 start_idx = (state.aes_page - 1) * ITEMS_PER_PAGE
                 page_items = filtered_results[start_idx : start_idx + ITEMS_PER_PAGE]
                 all_paths =[p for a, p, m in filtered_results]
+                _path_idx = {p: i for i, p in enumerate(all_paths)}
 
                 if not page_items:
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
@@ -4428,7 +4456,7 @@ async def index_page():
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
                     for avg_score, path, max_score in page_items:
                         safe_path = urllib.parse.quote(path)
-                        global_index = all_paths.index(path)
+                        global_index = _path_idx[path]
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-yellow-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -4523,6 +4551,7 @@ async def index_page():
                 start_idx = (state.nsfw_page - 1) * ITEMS_PER_PAGE
                 page_items = filtered_results[start_idx : start_idx + ITEMS_PER_PAGE]
                 all_paths =[p for d, p, l, dt in filtered_results]
+                _path_idx = {p: i for i, p in enumerate(all_paths)}
 
                 if not page_items:
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
@@ -4530,7 +4559,7 @@ async def index_page():
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
                     for danger_score, path, top_label, details in page_items:
                         safe_path = urllib.parse.quote(path)
-                        global_index = all_paths.index(path)
+                        global_index = _path_idx[path]
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-red-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -4627,6 +4656,7 @@ async def index_page():
                 start_idx = (state.face_page - 1) * ITEMS_PER_PAGE
                 page_items = filtered_results[start_idx : start_idx + ITEMS_PER_PAGE]
                 all_paths =[p for s, p in filtered_results]
+                _path_idx = {p: i for i, p in enumerate(all_paths)}
 
                 if not page_items:
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
@@ -4634,7 +4664,7 @@ async def index_page():
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
                     for sim_score, path in page_items:
                         safe_path = urllib.parse.quote(path)
-                        global_index = all_paths.index(path)
+                        global_index = _path_idx[path]
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-teal-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -4733,6 +4763,7 @@ async def index_page():
                 start_idx = (state.tags_page - 1) * ITEMS_PER_PAGE
                 page_items = filtered_results[start_idx : start_idx + ITEMS_PER_PAGE]
                 all_paths = [p for s, p, t in filtered_results]
+                _path_idx = {p: i for i, p in enumerate(all_paths)}
 
                 if not page_items:
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
@@ -4740,7 +4771,7 @@ async def index_page():
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
                     for score, path, tags_dict in page_items:
                         safe_path = urllib.parse.quote(path)
-                        global_index = all_paths.index(path)
+                        global_index = _path_idx[path]
                         
                         # Берем топ-3 тегов для предпросмотра
                         top_tags = sorted(tags_dict.items(), key=lambda x: x[1], reverse=True)[:3]
@@ -4817,7 +4848,10 @@ async def index_page():
             
         # ЖЕСТКИЕ ЛИМИТЫ ДЛЯ АБСОЛЮТНОЙ СТАБИЛЬНОСТИ
         GROUPS_PER_PAGE = int(state.groups_per_page)
-        MAX_ITEMS_PER_GROUP = 40  
+        MAX_ITEMS_PER_GROUP = 40
+        # Адаптивный лимит свернутой ленты (см. вкладку кластеров): без него
+        # 20 групп x 40 карточек рвут websocket
+        COLLAPSED_CAP = MAX_ITEMS_PER_GROUP if GROUPS_PER_PAGE <= 8 else (20 if GROUPS_PER_PAGE <= 14 else 12)  
         
         total_pages = max(1, (len(filtered_dupes) + GROUPS_PER_PAGE - 1) // GROUPS_PER_PAGE)
         if getattr(state, 'dupes_page', 1) > total_pages: state.dupes_page = 1
@@ -4870,8 +4904,23 @@ async def index_page():
                     ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
                 
                 ITEMS_PER_INNER_PAGE = 60 # Лимит при развороте
+
+                # ОДИН пакетный запрос метаданных на страницу вместо SELECT на каждую
+                # карточку (раньше до 800 отдельных запросов SQLite за один рендер)
+                _info_map = {}
+                try:
+                    _page_paths = [p for _g in page_groups for p in _g["paths"]]
+                    _c_info = search_engine.db_cache.conn.cursor()
+                    for _i in range(0, len(_page_paths), 900):
+                        _chunk = _page_paths[_i:_i+900]
+                        _ph = ','.join(['?']*len(_chunk))
+                        _c_info.execute(f"SELECT path, size_mb, width, height FROM files WHERE path IN ({_ph})", _chunk)
+                        for _row in _c_info.fetchall():
+                            _info_map[_row[0]] = _row[1:]
+                except Exception:
+                    pass
                 
-                def render_dupe_group(group_idx, group_obj):
+                async def render_dupe_group(group_idx, group_obj):
                     group = group_obj["paths"]
                     is_expanded = {'val': False}
                     inner_page = {'val': 1}
@@ -4884,49 +4933,50 @@ async def index_page():
                                 ui.label(f"(Файлов: {len(group)})").classes('font-bold text-orange-400 whitespace-nowrap')
                             
                             with ui.row().classes('gap-2 items-center shrink-0'):
-                                def select_group(val):
+                                async def select_group(val):
                                     for p in group: state.sel_dupes[p] = val
-                                    update_view()
-                                def invert_group():
+                                    await update_view()
+                                async def invert_group():
                                     for p in group: state.sel_dupes[p] = not state.sel_dupes.get(p, False)
-                                    update_view()
+                                    await update_view()
                                     
-                                ui.button('Выделить', on_click=lambda: select_group(True)).props('outline size=sm color=green')
-                                ui.button('Снять', on_click=lambda: select_group(False)).props('outline size=sm color=red')
-                                ui.button('Инверт.', on_click=invert_group).props('outline size=sm color=blue').tooltip('Инвертировать выделение')
+                                ui.button('Выделить', on_click=lambda: asyncio.create_task(select_group(True))).props('outline size=sm color=green')
+                                ui.button('Снять', on_click=lambda: asyncio.create_task(select_group(False))).props('outline size=sm color=red')
+                                ui.button('Инверт.', on_click=lambda: asyncio.create_task(invert_group())).props('outline size=sm color=blue').tooltip('Инвертировать выделение')
                                 
-                                btn_toggle = ui.button('Развернуть', on_click=lambda: toggle_expand()).props('size=sm color=gray')
-                                if len(group) <= MAX_ITEMS_PER_GROUP:
+                                btn_toggle = ui.button('Развернуть', on_click=lambda: asyncio.create_task(toggle_expand())).props('size=sm color=gray')
+                                if len(group) <= COLLAPSED_CAP:
                                     btn_toggle.set_visibility(False)
 
                         content_container = ui.column().classes('w-full p-0 m-0')
 
-                        def toggle_expand():
+                        async def toggle_expand():
                             is_expanded['val'] = not is_expanded['val']
                             inner_page['val'] = 1
                             btn_toggle.text = 'Свернуть' if is_expanded['val'] else 'Развернуть'
                             btn_toggle._props['color'] = 'orange' if is_expanded['val'] else 'gray'
                             btn_toggle.update()
-                            update_view()
+                            await update_view()
 
-                        def update_view():
+                        async def update_view():
                             content_container.clear()
                             with content_container:
+                                start_i = 0
                                 if is_expanded['val']:
                                     start_i = (inner_page['val'] - 1) * ITEMS_PER_INNER_PAGE
                                     end_i = start_i + ITEMS_PER_INNER_PAGE
                                     visible_group = group[start_i:end_i]
                                     row_cls = 'w-full gap-4 pb-2 items-start flex-wrap'
                                 else:
-                                    visible_group = group[:MAX_ITEMS_PER_GROUP]
+                                    visible_group = group[:COLLAPSED_CAP]
                                     row_cls = 'w-full gap-4 pb-2 items-start overflow-x-auto flex-nowrap'
 
-                                hidden_count = 0 if is_expanded['val'] else len(group) - MAX_ITEMS_PER_GROUP
+                                hidden_count = 0 if is_expanded['val'] else len(group) - COLLAPSED_CAP
 
                                 with ui.row().classes(row_cls):
-                                    for path in visible_group:
+                                    for _vi, path in enumerate(visible_group):
                                         safe_path = urllib.parse.quote(path)
-                                        local_index = group.index(path)
+                                        local_index = start_i + _vi
                                         
                                         with ui.column().classes('w-[200px] shrink-0 relative bg-gray-900 rounded overflow-hidden border border-gray-700 hover:border-orange-500 transition-colors'):
                                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -4945,9 +4995,7 @@ async def index_page():
                                             # Плеер ограничен текущей группой
                                             ui.image(f"/thumb/{safe_path}").classes('w-full h-[150px] object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=local_index, paths=group: open_media(idx, paths))
                                             
-                                            c = search_engine.db_cache.conn.cursor()
-                                            c.execute("SELECT size_mb, width, height FROM files WHERE path=?", (path,))
-                                            info = c.fetchone()
+                                            info = _info_map.get(path)
                                             size_str = f"{info[0]:.2f} MB" if info and info[0] else "N/A"
                                             res_str = f"{info[1]}x{info[2]}" if info and info[1] else "N/A"
                                             
@@ -4957,6 +5005,9 @@ async def index_page():
                                                     ui.button(icon='folder', on_click=lambda p=path: reveal_file_native(p)).props('flat round dense color=white size=xs').tooltip('Открыть папку')
                                                 ui.label(size_str).classes('text-yellow-400 font-bold text-xs')
                                                 ui.label(os.path.basename(path)).classes('text-gray-400 text-[10px] truncate w-full').tooltip(path)
+
+                                        if (_vi + 1) % 8 == 0:
+                                            await asyncio.sleep(0)
 
                                     if hidden_count > 0 and not is_expanded['val']:
                                         with ui.card().classes('w-[200px] h-[210px] shrink-0 flex flex-col items-center justify-center bg-gray-900 border border-dashed border-gray-600 gap-2 p-4 cursor-pointer hover:border-orange-500 transition-colors').on('click', toggle_expand):
@@ -4968,19 +5019,21 @@ async def index_page():
                                 if is_expanded['val'] and len(group) > ITEMS_PER_INNER_PAGE:
                                     tot_inner_pages = max(1, (len(group) + ITEMS_PER_INNER_PAGE - 1) // ITEMS_PER_INNER_PAGE)
                                     
-                                    def change_inner_page(d):
+                                    async def change_inner_page(d):
                                         inner_page['val'] = max(1, min(tot_inner_pages, inner_page['val'] + d))
-                                        update_view()
+                                        await update_view()
 
                                     with ui.row().classes('w-full justify-center items-center gap-4 py-2 border-t border-gray-700 mt-2'):
-                                        ui.button(icon='chevron_left', on_click=lambda: change_inner_page(-1)).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_left', on_click=lambda: asyncio.create_task(change_inner_page(-1))).props('flat outline color=orange size=sm')
                                         ui.label(f'Под-страница {inner_page["val"]} из {tot_inner_pages}').classes('text-gray-400 text-xs font-bold')
-                                        ui.button(icon='chevron_right', on_click=lambda: change_inner_page(1)).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_right', on_click=lambda: asyncio.create_task(change_inner_page(1))).props('flat outline color=orange size=sm')
 
-                        update_view() # Первичная отрисовка при создании
+                        await update_view() # Первичная отрисовка при создании
 
                 for group_idx, group in enumerate(page_groups):
-                    render_dupe_group(group_idx, group)
+                    await render_dupe_group(group_idx, group)
+                    # Без паузы event-loop блокируется и websocket отстегивается
+                    await asyncio.sleep(0)
 
             ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=orange-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
@@ -6179,6 +6232,10 @@ async def index_page():
                 GROUPS_PER_PAGE = int(state.groups_per_page)
                 MAX_ITEMS_PER_GROUP = 30  # В свернутом виде
                 ITEMS_PER_PAGE_CLUSTER = 60 # Во внутреннем развернутом виде (безопасно для DOM)
+                # Адаптивный лимит свернутой ленты: 20 групп x 30 карточек = ~6000 элементов
+                # DOM — event-loop и websocket этого не переживают. Больше групп на странице
+                # -> компактнее лента (остальное по кнопке "Развернуть").
+                COLLAPSED_CAP = MAX_ITEMS_PER_GROUP if GROUPS_PER_PAGE <= 8 else (20 if GROUPS_PER_PAGE <= 14 else 12)
                 
                 # Инициализация состояния: кто развернут и на какой внутренней странице находится
                 if not hasattr(state, 'expanded_clusters'):
@@ -6235,7 +6292,7 @@ async def index_page():
                         if not page_groups:
                             ui.label("Нет файлов, подходящих под выбранный фильтр.").classes("text-gray-400 m-4")
                         
-                        def render_cluster_group(group):
+                        async def render_cluster_group(group):
                             paths = group["paths"]
                             is_expanded = {'val': False}
                             inner_page = {'val': 1}
@@ -6248,49 +6305,50 @@ async def index_page():
                                         ui.label(f"(Файлов: {len(paths)})").classes('font-bold text-purple-400 whitespace-nowrap')
                                     
                                     with ui.row().classes('gap-2 items-center shrink-0'):
-                                        def select_cluster(val):
+                                        async def select_cluster(val):
                                             for p in paths: state.sel_cluster[p] = val
-                                            update_view()
-                                        def invert_cluster():
+                                            await update_view()
+                                        async def invert_cluster():
                                             for p in paths: state.sel_cluster[p] = not state.sel_cluster.get(p, False)
-                                            update_view()
+                                            await update_view()
 
-                                        ui.button('Выделить', on_click=lambda: select_cluster(True)).props('outline size=sm color=green')
-                                        ui.button('Снять', on_click=lambda: select_cluster(False)).props('outline size=sm color=red')
-                                        ui.button('Инверт.', on_click=invert_cluster).props('outline size=sm color=blue').tooltip('Инвертировать выделение')
+                                        ui.button('Выделить', on_click=lambda: asyncio.create_task(select_cluster(True))).props('outline size=sm color=green')
+                                        ui.button('Снять', on_click=lambda: asyncio.create_task(select_cluster(False))).props('outline size=sm color=red')
+                                        ui.button('Инверт.', on_click=lambda: asyncio.create_task(invert_cluster())).props('outline size=sm color=blue').tooltip('Инвертировать выделение')
                                         
-                                        btn_toggle = ui.button('Развернуть', on_click=lambda: toggle_expand()).props('size=sm color=gray')
-                                        if len(paths) <= MAX_ITEMS_PER_GROUP:
+                                        btn_toggle = ui.button('Развернуть', on_click=lambda: asyncio.create_task(toggle_expand())).props('size=sm color=gray')
+                                        if len(paths) <= COLLAPSED_CAP:
                                             btn_toggle.set_visibility(False)
 
                                 content_container = ui.column().classes('w-full p-0 m-0')
 
-                                def toggle_expand():
+                                async def toggle_expand():
                                     is_expanded['val'] = not is_expanded['val']
                                     inner_page['val'] = 1
                                     btn_toggle.text = 'Свернуть' if is_expanded['val'] else 'Развернуть'
                                     btn_toggle._props['color'] = 'purple' if is_expanded['val'] else 'gray'
                                     btn_toggle.update()
-                                    update_view()
+                                    await update_view()
 
-                                def update_view():
+                                async def update_view():
                                     content_container.clear()
                                     with content_container:
+                                        start_i = 0
                                         if is_expanded['val']:
                                             start_i = (inner_page['val'] - 1) * ITEMS_PER_PAGE_CLUSTER
                                             end_i = start_i + ITEMS_PER_PAGE_CLUSTER
                                             visible_group = paths[start_i:end_i]
                                             row_cls = 'w-full gap-4 pb-2 items-start flex-wrap'
                                         else:
-                                            visible_group = paths[:MAX_ITEMS_PER_GROUP]
+                                            visible_group = paths[:COLLAPSED_CAP]
                                             row_cls = 'w-full gap-4 pb-2 items-start overflow-x-auto flex-nowrap'
                                             
-                                        hidden_count = 0 if is_expanded['val'] else len(paths) - MAX_ITEMS_PER_GROUP
+                                        hidden_count = 0 if is_expanded['val'] else len(paths) - COLLAPSED_CAP
                                         
                                         with ui.row().classes(row_cls):
-                                            for path in visible_group:
+                                            for _vi, path in enumerate(visible_group):
                                                 safe_path = urllib.parse.quote(path)
-                                                local_index = paths.index(path)
+                                                local_index = start_i + _vi
                                                 
                                                 with ui.column().classes('w-[200px] shrink-0 relative bg-gray-900 rounded overflow-hidden border border-gray-700 hover:border-purple-500 transition-colors'):
                                                     with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
@@ -6310,6 +6368,10 @@ async def index_page():
                                                     with ui.column().classes('p-2 gap-0 w-full'):
                                                         ui.label(os.path.basename(path)).classes('text-gray-400 text-[10px] truncate w-full').tooltip(path)
 
+                                                # Отдаём цикл событий каждые 8 карточек: websocket не отстегивается
+                                                if (_vi + 1) % 8 == 0:
+                                                    await asyncio.sleep(0)
+
                                             if hidden_count > 0 and not is_expanded['val']:
                                                 with ui.card().classes('w-[200px] h-[190px] shrink-0 flex flex-col items-center justify-center bg-gray-900 border border-dashed border-gray-600 gap-2 p-4 cursor-pointer hover:border-purple-500 transition-colors').on('click', toggle_expand):
                                                     ui.icon('more_horiz', size='3rem').classes('text-gray-500')
@@ -6319,19 +6381,21 @@ async def index_page():
                                         if is_expanded['val'] and len(paths) > ITEMS_PER_PAGE_CLUSTER:
                                             tot_c_pages = max(1, (len(paths) + ITEMS_PER_PAGE_CLUSTER - 1) // ITEMS_PER_PAGE_CLUSTER)
                                             
-                                            def change_c_page(d):
+                                            async def change_c_page(d):
                                                 inner_page['val'] = max(1, min(tot_c_pages, inner_page['val'] + d))
-                                                update_view()
+                                                await update_view()
 
                                             with ui.row().classes('w-full justify-center items-center gap-4 py-2 border-t border-gray-700 mt-4'):
-                                                ui.button(icon='chevron_left', on_click=lambda: change_c_page(-1)).props('flat outline color=purple size=sm')
+                                                ui.button(icon='chevron_left', on_click=lambda: asyncio.create_task(change_c_page(-1))).props('flat outline color=purple size=sm')
                                                 ui.label(f'Под-страница {inner_page["val"]} из {tot_c_pages}').classes('text-gray-400 text-xs font-bold')
-                                                ui.button(icon='chevron_right', on_click=lambda: change_c_page(1)).props('flat outline color=purple size=sm')
+                                                ui.button(icon='chevron_right', on_click=lambda: asyncio.create_task(change_c_page(1))).props('flat outline color=purple size=sm')
 
-                                update_view() # Первичная отрисовка
+                                await update_view() # Первичная отрисовка
 
                         for group in page_groups:
-                            render_cluster_group(group)
+                            await render_cluster_group(group)
+                            # Без паузы event-loop блокируется и websocket отстегивается
+                            await asyncio.sleep(0)
 
                     ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=purple-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
             
