@@ -2288,6 +2288,10 @@ def _ort_preferred_providers(rt):
 
 # Недостающая DLL -> pip-пакет, который её содержит (Windows-колёса есть у всех)
 _CUDA12_DLL_HINT = [
+    ('cublaslt64_13', 'torch==2.11.0+cu130 --index-url https://download.pytorch.org/whl/cu130 (DLL CUDA 13 уже внутри PyTorch, папка torch/lib)'),
+    ('cublas64_13', 'torch==2.11.0+cu130 --index-url https://download.pytorch.org/whl/cu130 (DLL CUDA 13 уже внутри PyTorch, папка torch/lib)'),
+    ('cudart64_13', 'torch==2.11.0+cu130 --index-url https://download.pytorch.org/whl/cu130 (DLL CUDA 13 уже внутри PyTorch, папка torch/lib)'),
+    ('cufft64_12', 'torch==2.11.0+cu130 --index-url https://download.pytorch.org/whl/cu130 (DLL CUDA 13 уже внутри PyTorch, папка torch/lib)'),
     ('cublaslt64_12', 'nvidia-cublas-cu12'),
     ('cublas64_12', 'nvidia-cublas-cu12'),
     ('cudart64_12', 'nvidia-cuda-runtime-cu12'),
@@ -2350,9 +2354,9 @@ def _capture_native_stderr(fn, out):
 
 def _log_cpu_provider_warning(what):
     state.add_log(f"⚠️ {what}: РАБОТАЕТ НА CPU — GPU-ускорения НЕТ!")
-    state.add_log("   Вариант 1 (рекомендую): доустановить DLL CUDA 12 pip-пакетами NVIDIA:")
-    state.add_log("   pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cusolver-cu12 nvidia-cusparse-cu12")
-    state.add_log("   (программа сама найдёт эти DLL, PATH менять не нужно; после установки — перезапуск)")
+    state.add_log("   Вариант 1 (рекомендую): onnxruntime-gpu 1.30+ собран под CUDA 13 и берёт DLL из PyTorch — проверьте установку PyTorch cu130:")
+    state.add_log("   pip install --force-reinstall torch==2.11.0+cu130 --index-url https://download.pytorch.org/whl/cu130")
+    state.add_log("   (программа сама находит DLL в папке torch/lib, PATH менять не нужно; после установки — полный перезапуск)")
     state.add_log("   Вариант 2 (если первый не помог): pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml && pip install onnxruntime-directml — GPU через DirectML, без CUDA DLL.")
 
 def _log_cuda_dll_inventory():

@@ -25,17 +25,12 @@ scikit-learn
 # Danbooru Tags dependencies:
 pandas
 
-# Пакеты для поиска по лицу:
-# insightface
-# onnxruntime-gpu
-# nvidia-cublas-cu12
-# nvidia-cudnn-cu12
-# nvidia-cufft-cu12
-# nvidia-curand-cu12
-# nvidia-cusolver-cu12
-# nvidia-cusparse-cu12
-# nvidia-cuda-runtime-cu12
+# === GPU для ONNX (тегирование Danbooru + поиск по лицам) ===
+# onnxruntime-gpu 1.30+ собран под CUDA 13 и берёт ВСЕ нужные DLL из torch/lib
+# (PyTorch cu130 выше). Отдельные pip-пакеты nvidia-*-cu12 НЕ нужны.
+# Программа сама регистрирует папку torch/lib для onnxruntime (os.add_dll_directory).
+# Проверено на RTX 4080: "✅ Tag-модель: используется GPU (CUDAExecutionProvider)".
 # NOTE: HF-repos 'ussoewwin' (Insightface_for_windows / onnxruntime-gpu-1.24.0) are dead (HTTP 401).
-# insightface wheel is now taken from the Gourieff/Assets mirror, onnxruntime-gpu from PyPI.
+# insightface wheel is taken from the Gourieff/Assets mirror (PyPI has no win build).
 https://github.com/Gourieff/Assets/raw/main/Insightface/insightface-0.7.3-cp313-cp313-win_amd64.whl
-onnxruntime-gpu==1.24.4
+onnxruntime-gpu==1.30.0

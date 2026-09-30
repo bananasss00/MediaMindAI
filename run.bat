@@ -8,6 +8,8 @@ cd /d "%~dp0"
 :: ИЗОЛЯЦИЯ UV
 set "UV_CACHE_DIR=%~dp0.uv_cache"
 set "UV_PYTHON_INSTALL_DIR=%~dp0.uv_python"
+:: uv: копирование вместо hardlink (на exFAT/сетевых дисках жёсткие ссылки недоступны)
+set "UV_LINK_MODE=copy"
 
 :: ==============================================================
 :: БЛОК 1: ПЕРВЫЙ ЗАПУСК (СКАЧИВАНИЕ И УСТАНОВКА)
@@ -31,8 +33,10 @@ if not exist ".venv\Scripts\python.exe" (
     ".bin\uv.exe" venv --python 3.13 .venv
 
     echo [3/5] Скачивание и установка нейросетевых библиотек...
+    ".bin\uv.exe" pip uninstall onnxruntime onnxruntime-directml >nul 2>&1
     ".bin\uv.exe" pip install -r requirements.txt --index-strategy unsafe-best-match
     copy /y requirements.txt ".venv\requirements.installed" >nul
+    ".venv\Scripts\python.exe" -c "import onnxruntime as o; print('onnxruntime', o.__version__, 'providers:', o.get_available_providers())"
 
     echo[4/5] Очистка временных файлов для экономии места...
     ".bin\uv.exe" cache clean
@@ -67,12 +71,14 @@ if exist "requirements.txt" (
         fc requirements.txt ".venv\requirements.installed" >nul 2>nul
         if errorlevel 1 (
             echo [INFO] Обнаружены изменения в requirements.txt. Обновление зависимостей...
+            ".bin\uv.exe" pip uninstall onnxruntime onnxruntime-directml >nul 2>&1
             ".bin\uv.exe" pip install -r requirements.txt --index-strategy unsafe-best-match
             copy /y requirements.txt ".venv\requirements.installed" >nul
             ".bin\uv.exe" cache clean
         )
     ) else (
         echo [INFO] Восстановление списка зависимостей...
+        ".bin\uv.exe" pip uninstall onnxruntime onnxruntime-directml >nul 2>&1
         ".bin\uv.exe" pip install -r requirements.txt --index-strategy unsafe-best-match
         copy /y requirements.txt ".venv\requirements.installed" >nul
     )
