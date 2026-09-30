@@ -45,12 +45,15 @@ import time
 import json
 import shutil
 import hashlib
+import pickle
 import urllib.parse
 import io
 import sqlite3
 import datetime
 import concurrent.futures
-from collections import defaultdict
+import threading
+import traceback
+from collections import defaultdict, deque
 from pathlib import Path
 import subprocess
 
@@ -63,22 +66,34 @@ import torch
 import torch.nn.functional as F
 
 # --- ПРОБРОС SAGE ATTENTION (РУЧНОЙ MONKEY PATCH) ---
+# ВАЖНО: SageAttention — приближённое внимание. Для эмбеддинг-моделей оно слегка меняет векторы,
+# поэтому патч применяется ТОЛЬКО если пользователь явно включил его в настройках (см. apply_sage_attention).
 try:
     from sageattention import sageattn
-    
-    original_sdpa = F.scaled_dot_product_attention
-
-    def sage_wrapper(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
-        if attn_mask is not None:
-            return original_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kwargs)
-        return sageattn(query, key, value, is_causal=is_causal)
-
-    F.scaled_dot_product_attention = sage_wrapper
-    # print("✅ SageAttention успешно активирован и подменил SDPA!")
-
+    SAGEATTENTION_AVAILABLE = True
 except Exception as e:
+    SAGEATTENTION_AVAILABLE = False
     print(f"⚠️ SageAttention недоступен. Используем стандартный PyTorch SDPA.")
     print(f"   (Детали: {e})")
+
+_original_sdpa = F.scaled_dot_product_attention
+
+def apply_sage_attention():
+    """Включает SageAttention (подмена SDPA). Вызывается по настройке 'sage_attention'."""
+    if not SAGEATTENTION_AVAILABLE:
+        print("⚠️ SageAttention выключен: библиотека не установлена (pip install sageattention).")
+        return
+    def sage_wrapper(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+        if attn_mask is not None:
+            return _original_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kwargs)
+        return sageattn(query, key, value, is_causal=is_causal)
+    F.scaled_dot_product_attention = sage_wrapper
+    print("✅ SageAttention активирован (подменяет SDPA).")
+
+def restore_sdpa():
+    """Возвращает стандартный точный SDPA (математически чистые эмбеддинги)."""
+    F.scaled_dot_product_attention = _original_sdpa
+    print("✅ SageAttention отключен — используется стандартный SDPA.")
 
 # --- ИНТЕГРАЦИЯ INSIGHTFACE ---
 try:
@@ -108,6 +123,8 @@ os.environ["TORCH_HOME"] = os.path.join(current_dir, "models")
 CONFIG_FILE = os.path.join(current_dir, 'config.json')
 THUMB_CACHE_DIR = os.path.join(current_dir, ".thumbs")
 os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
+# Лимит одновременной генерации миниатюр (см. read_thumb)
+thumb_generation_semaphore = threading.Semaphore(8)
 
 SUPPORTED_IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff')
 SUPPORTED_VIDEOS = ('.mp4', '.avi', '.mov', '.mkv', '.webm')
@@ -176,17 +193,34 @@ def read_thumb(file_path: str):
 
     ext = os.path.splitext(clean_path)[1].lower()
     try:
-        if ext in SUPPORTED_IMAGES:
-            with Image.open(clean_path) as img:
-                img.thumbnail((300, 300))
-                img.convert('RGB').save(thumb_path, format="JPEG", quality=80)
-        elif ext in SUPPORTED_VIDEOS:
-            with av.open(clean_path) as container:
-                for frame in container.decode(video=0):
-                    img = frame.to_image()
+        # Ограничиваем одновременную генерацию миниатюр: иначе первый показ большой галереи
+        # порождает десятки параллельных открытий полноразмерных файлов и бьет по диску и RAM
+        with thumb_generation_semaphore:
+            if ext in SUPPORTED_IMAGES:
+                with Image.open(clean_path) as img:
                     img.thumbnail((300, 300))
                     img.convert('RGB').save(thumb_path, format="JPEG", quality=80)
-                    break
+            elif ext in SUPPORTED_VIDEOS:
+                with av.open(clean_path) as container:
+                    stream = container.streams.video[0]
+                    frame = None
+                    # Берем кадр ~1 сек: первый кадр видео часто черный
+                    try:
+                        if stream.duration and stream.time_base:
+                            dur_s = float(stream.duration * stream.time_base)
+                            target_s = min(1.0, dur_s * 0.1)
+                            container.seek(int(target_s / float(stream.time_base)), stream=stream, backward=True)
+                            for f in container.decode(video=0):
+                                frame = f; break
+                    except Exception:
+                        frame = None
+                    if frame is None:
+                        for f in container.decode(video=0):
+                            frame = f; break
+                    if frame is not None:
+                        img = frame.to_image()
+                        img.thumbnail((300, 300))
+                        img.convert('RGB').save(thumb_path, format="JPEG", quality=80)
         if os.path.exists(thumb_path):
             return FileResponse(thumb_path)
     except: pass
@@ -217,26 +251,105 @@ def get_fast_hash(file_path):
         # Fallback если файл заблокирован
         return hashlib.md5(file_path.encode('utf-8')).hexdigest()
 
+# ==========================================
+# СЕРИАЛИЗАЦИЯ ЭМБЕДДИНГОВ (СЫРЫЕ БАЙТЫ)
+# ==========================================
+# Раньше эмбеддинги писались через torch.save(...) на СРЕЗЕ батч-тензора. torch.save сериализует
+# весь storage среза целиком (весь батч!), из-за чего каждая строка БД раздувалась до мегабайт.
+def encode_features_blob(tensor) -> bytes:
+    """Кодирует эмбеддинг в сырые float32-байты: компактно и в десятки раз быстрее torch.save."""
+    try:
+        return tensor.detach().cpu().float().contiguous().numpy().tobytes()
+    except Exception:
+        return b''
+
+def decode_features_blob(blob):
+    """Декодирует эмбеддинг из BLOB в np.ndarray (float32, 1-D).
+    Обратная совместимость: torch.save-ZIP ('PK'), legacy-pickle (\x80) и сырые float32-байты."""
+    if not blob:
+        return None
+    if blob[:2] == b'PK':
+        # Старый раздутый формат torch.save
+        t = torch.load(io.BytesIO(blob), weights_only=False)
+        return t.float().cpu().numpy().flatten()
+    if blob[:1] == b'\x80':
+        # Совсем старый pickle-формат
+        obj = pickle.loads(blob)
+        if isinstance(obj, torch.Tensor): obj = obj.detach().cpu().float().numpy()
+        return np.asarray(obj, dtype=np.float32).flatten()
+    return np.frombuffer(blob, dtype=np.float32).copy()
+
+def _human_size(n):
+    """Человекочитаемый размер для логов пересборки."""
+    try: n = float(n)
+    except Exception: return '?'
+    for unit in ('Б', 'КБ', 'МБ', 'ГБ'):
+        if n < 1024 or unit == 'ГБ': return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} ТБ"
+
+def _recode_feature_row(row):
+    """(model, hash, blob) -> (model, hash, blob_v2): старый раздутый блоб -> сырые float32-байты.
+    Если блоб не декодируется — копируется КАК ЕСТЬ, чтобы пересборка не падала из-за одной битой строки."""
+    model, h, blob = row
+    try:
+        dec = decode_features_blob(blob)
+        if dec is not None and dec.size > 0:
+            return (model, h, np.ascontiguousarray(np.asarray(dec, dtype=np.float32)).tobytes())
+    except Exception: pass
+    return (model, h, blob)
+
+def _recode_face_row(row):
+    """(hash, face_idx, blob) -> то же с перекодированием; b''-маркеры 'лиц нет' сохраняются."""
+    h, idx, blob = row
+    if not blob: return (h, idx, blob)
+    try:
+        dec = decode_features_blob(blob)
+        if dec is not None and dec.size > 0:
+            return (h, idx, np.ascontiguousarray(np.asarray(dec, dtype=np.float32)).tobytes())
+    except Exception: pass
+    return (h, idx, blob)
+
+# Таблица для векторного popcount по 64-битным значениям (работает на любой версии NumPy)
+_POPCNT_LUT = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
+
+def _popcount_u64(values):
+    """Число единичных бит в массиве uint64 (векторно, без popcnt-инструкций)."""
+    a = np.ascontiguousarray(values, dtype=np.uint64)
+    return _POPCNT_LUT[a.view(np.uint8).reshape(-1, 8)].sum(axis=1, dtype=np.int64)
+
 class DatabaseCache:
+    # Сколько последних поисковых запросов хранить в sim_cache/rerank_cache_v2 (остальное авто-удаляется)
+    SEARCH_HISTORY_KEEP = 30
+
     def __init__(self, db_path='image_cache.db'):
+        self.db_path = db_path
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        self.conn.execute("PRAGMA journal_mode=WAL") 
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA cache_size=-262144") 
-        self.conn.execute("PRAGMA mmap_size=2147483648") 
-        self.conn.execute("PRAGMA temp_store=MEMORY")
+        self._apply_pragmas()
 
         self._migrate_if_needed()
         self._init_tables()
+
+        # Фоновая однократная пересборка, если в базе лежат распухшие torch.save-блобы
+        threading.Thread(target=self._auto_compact, daemon=True, name='db-auto-compact').start()
+
+    def _apply_pragmas(self):
+        c = self.conn.cursor()
+        c.execute("PRAGMA journal_mode=WAL") 
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA cache_size=-262144") 
+        c.execute("PRAGMA mmap_size=2147483648") 
+        c.execute("PRAGMA temp_store=MEMORY")
+        c.execute("PRAGMA busy_timeout=30000")
 
     def _init_tables(self):
         c = self.conn.cursor()
         c.execute('''CREATE TABLE IF NOT EXISTS files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, PRIMARY KEY (hash, path))''')
         c.execute('''CREATE TABLE IF NOT EXISTS phash_cache (hash TEXT PRIMARY KEY, phash TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS emb_cache (model TEXT, hash TEXT, features BLOB, PRIMARY KEY (model, hash))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS rerank_cache_v2 (model TEXT, query TEXT, hash TEXT, score REAL, PRIMARY KEY (model, query, hash))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS rerank_cache_v2 (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))''')
         c.execute('''CREATE TABLE IF NOT EXISTS aes_cache (model TEXT, hash TEXT, avg_score REAL, max_score REAL, PRIMARY KEY (model, hash))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS sim_cache (model TEXT, query TEXT, hash TEXT, score REAL, PRIMARY KEY (model, query, hash))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS sim_cache (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))''')
         c.execute('''CREATE TABLE IF NOT EXISTS nsfw_cache (model TEXT, hash TEXT, top_label TEXT, danger_score REAL, details TEXT, PRIMARY KEY (model, hash))''')
         c.execute('''CREATE TABLE IF NOT EXISTS face_cache (hash TEXT, face_idx INTEGER, embedding BLOB, PRIMARY KEY (hash, face_idx))''')
         c.execute('''CREATE TABLE IF NOT EXISTS tags_cache (model TEXT, hash TEXT, tags TEXT, PRIMARY KEY (model, hash))''')
@@ -246,6 +359,10 @@ class DatabaseCache:
         c.execute('CREATE INDEX IF NOT EXISTS idx_emb_hash ON emb_cache(hash)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_face_hash ON face_cache(hash)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_tags_hash ON tags_cache(hash)')
+        # ts-колонки для авто-очистки истории поиска (для баз, созданных до этой версии)
+        for t in ('sim_cache', 'rerank_cache_v2'):
+            try: c.execute(f"ALTER TABLE {t} ADD COLUMN ts REAL")
+            except sqlite3.OperationalError: pass
         self.conn.commit()
 
     def _migrate_if_needed(self):
@@ -328,12 +445,15 @@ class DatabaseCache:
             for row in c.fetchall():
                 result[row[0]] = row[1]
                 
-        insert_data =[]
-        for p in paths:
-            if p not in result and os.path.exists(p):
+        # Новые файлы: хешируем и читаем размеры ПАРАЛЛЕЛЬНО (это чистый I/O, диску всё равно,
+        # а SSD/CPU при 8-16 потоках справляются в 5-10 раз быстрее)
+        missing = [p for p in paths if p not in result]
+        insert_data = []
+        if missing:
+            def _probe(p):
+                if not os.path.exists(p): return None
                 h = get_fast_hash(p)
-                result[p] = h
-                try: 
+                try:
                     size_mb = os.path.getsize(p) / (1024 * 1024)
                     w, h_dim = 0, 0
                     ext = os.path.splitext(p)[1].lower()
@@ -346,9 +466,15 @@ class DatabaseCache:
                             w, h_dim = stream.width, stream.height
                 except Exception:
                     size_mb, w, h_dim = 0.0, 0, 0
+                return (h, p, size_mb, w, h_dim)
+            
+            max_workers = min(16, (os.cpu_count() or 4) * 2)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                for row in executor.map(_probe, missing):
+                    if row is None: continue
+                    result[row[1]] = row[0]
+                    insert_data.append(row)
                     
-                insert_data.append((h, p, size_mb, w, h_dim))
-                
         if insert_data:
             c.executemany("INSERT OR IGNORE INTO files (hash, path, size_mb, width, height) VALUES (?, ?, ?, ?, ?)", insert_data)
             self.conn.commit()
@@ -384,7 +510,14 @@ class DatabaseCache:
         c.execute("SELECT embedding FROM face_cache WHERE hash=?", (file_hash,))
         rows = c.fetchall()
         if not rows: return None
-        return [np.frombuffer(r[0], dtype=np.float32) for r in rows if len(r[0]) > 0]
+        result = []
+        for r in rows:
+            if not r[0]: continue
+            try:
+                dec = decode_features_blob(r[0])
+                if dec is not None and dec.size > 0: result.append(dec)
+            except Exception: pass
+        return result
 
     def save_face_embeddings_batch(self, batch_data):
         if not batch_data: return
@@ -410,6 +543,14 @@ class DatabaseCache:
         c.execute("INSERT OR REPLACE INTO nsfw_cache (model, hash, top_label, danger_score, details) VALUES (?, ?, ?, ?, ?)", (model_name, file_hash, top_label, danger_score, json.dumps(details)))
         self.conn.commit()
 
+    def save_nsfw_scores_batch(self, model_name, items):
+        """items: список (file_hash, top_label, danger_score, details_dict). Один commit на батч."""
+        if not items: return
+        c = self.conn.cursor()
+        c.executemany("INSERT OR REPLACE INTO nsfw_cache (model, hash, top_label, danger_score, details) VALUES (?, ?, ?, ?, ?)",
+                      [(model_name, h, lbl, d, json.dumps(det)) for h, lbl, d, det in items])
+        self.conn.commit()
+
     # --- Общие ---
     def get_query_sims(self, model_name, query):
         c = self.conn.cursor()
@@ -417,10 +558,13 @@ class DatabaseCache:
         return {row[0]: row[1] for row in c.fetchall()}
 
     def save_query_sims(self, model_name, query, hashes, scores):
+        if not hashes: return
         c = self.conn.cursor()
-        data =[(model_name, query, h, s) for h, s in zip(hashes, scores)]
-        c.executemany("INSERT OR REPLACE INTO sim_cache (model, query, hash, score) VALUES (?, ?, ?, ?)", data)
+        now = time.time()
+        data =[(model_name, query, h, s, now) for h, s in zip(hashes, scores)]
+        c.executemany("INSERT OR REPLACE INTO sim_cache (model, query, hash, score, ts) VALUES (?, ?, ?, ?, ?)", data)
         self.conn.commit()
+        self._prune_query_caches()
 
     def get_aesthetic_score(self, model_name, file_hash):
         c = self.conn.cursor()
@@ -432,19 +576,56 @@ class DatabaseCache:
         c.execute("INSERT OR REPLACE INTO aes_cache (model, hash, avg_score, max_score) VALUES (?, ?, ?, ?)", (model_name, file_hash, avg_score, max_score))
         self.conn.commit()
 
+    def save_aesthetic_scores_batch(self, model_name, items):
+        """items: список (file_hash, avg_score, max_score). Один commit на батч."""
+        if not items: return
+        c = self.conn.cursor()
+        c.executemany("INSERT OR REPLACE INTO aes_cache (model, hash, avg_score, max_score) VALUES (?, ?, ?, ?)",
+                      [(model_name, h, a, m) for h, a, m in items])
+        self.conn.commit()
+
     def get_image_features(self, model_name, file_hash):
         c = self.conn.cursor()
         c.execute("SELECT features FROM emb_cache WHERE model=? AND hash=?", (model_name, file_hash))
         result = c.fetchone()
-        if result is not None: return torch.load(io.BytesIO(result[0]), weights_only=False)
+        if result is not None:
+            decoded = decode_features_blob(result[0])
+            if decoded is not None:
+                return torch.from_numpy(decoded.astype(np.float32, copy=False))
         return None
 
     def save_image_features(self, model_name, file_hash, features):
         c = self.conn.cursor()
-        features_bytes = io.BytesIO()
-        torch.save(features, features_bytes)
-        c.execute("INSERT OR REPLACE INTO emb_cache (model, hash, features) VALUES (?, ?, ?)", (model_name, file_hash, features_bytes.getvalue()))
+        c.execute("INSERT OR REPLACE INTO emb_cache (model, hash, features) VALUES (?, ?, ?)", (model_name, file_hash, encode_features_blob(features)))
         self.conn.commit()
+
+    def save_image_features_batch(self, model_name, items):
+        """Батч-запись эмбеддингов: ОДИН commit на батч вместо fsync на каждый файл.
+        items: список (file_hash, tensor)."""
+        if not items: return
+        c = self.conn.cursor()
+        data = [(model_name, h, encode_features_blob(t)) for h, t in items]
+        c.executemany("INSERT OR REPLACE INTO emb_cache (model, hash, features) VALUES (?, ?, ?)", data)
+        self.conn.commit()
+
+    def get_image_features_batch(self, model_name, hashes):
+        """Батч-чтение эмбеддингов: один SQL-запрос на чанк вместо SELECT на файл.
+        Возвращает {hash: np.ndarray float32 1-D}."""
+        result = {}
+        if not hashes: return result
+        c = self.conn.cursor()
+        uniq = list(set(hashes))
+        chunk_size = 900
+        for i in range(0, len(uniq), chunk_size):
+            chunk = uniq[i:i+chunk_size]
+            ph = ','.join(['?'] * len(chunk))
+            c.execute(f"SELECT hash, features FROM emb_cache WHERE model=? AND hash IN ({ph})", [model_name] + chunk)
+            for h, blob in c.fetchall():
+                try:
+                    decoded = decode_features_blob(blob)
+                    if decoded is not None: result[h] = decoded
+                except Exception: pass
+        return result
 
     def get_rerank_score(self, model_name, query, file_hash):
         c = self.conn.cursor()
@@ -454,8 +635,18 @@ class DatabaseCache:
 
     def save_rerank_score(self, model_name, query, file_hash, score):
         c = self.conn.cursor()
-        c.execute("INSERT OR REPLACE INTO rerank_cache_v2 (model, query, hash, score) VALUES (?, ?, ?, ?)", (model_name, query, file_hash, score))
+        c.execute("INSERT OR REPLACE INTO rerank_cache_v2 (model, query, hash, score, ts) VALUES (?, ?, ?, ?, ?)", (model_name, query, file_hash, score, time.time()))
         self.conn.commit()
+
+    def save_rerank_scores_batch(self, model_name, query, items):
+        """items: список (file_hash, score). Один commit на батч."""
+        if not items: return
+        c = self.conn.cursor()
+        now = time.time()
+        c.executemany("INSERT OR REPLACE INTO rerank_cache_v2 (model, query, hash, score, ts) VALUES (?, ?, ?, ?, ?)",
+                      [(model_name, query, h, s, now) for h, s in items])
+        self.conn.commit()
+        self._prune_query_caches()
 
     def get_max_danger_score(self, path):
         h = self.get_hash_by_path(path)
@@ -464,6 +655,27 @@ class DatabaseCache:
         c.execute("SELECT MAX(danger_score) FROM nsfw_cache WHERE hash=?", (h,))
         res = c.fetchone()
         return res[0] if res and res[0] is not None else -1.0
+
+    def get_max_danger_scores(self, paths):
+        """Батч-версия get_max_danger_score: {path: max_danger} за пару SQL-запросов вместо двух на файл."""
+        result = {}
+        if not paths: return result
+        c = self.conn.cursor()
+        uniq = list(set(paths))
+        chunk_size = 900
+        for i in range(0, len(uniq), chunk_size):
+            chunk = uniq[i:i+chunk_size]
+            ph = ','.join(['?'] * len(chunk))
+            c.execute(f"SELECT path, hash FROM files WHERE path IN ({ph})", chunk)
+            path_to_hash = {r[0]: r[1] for r in c.fetchall()}
+            if not path_to_hash: continue
+            hashes = list(path_to_hash.values())
+            ph2 = ','.join(['?'] * len(hashes))
+            c.execute(f"SELECT hash, MAX(danger_score) FROM nsfw_cache WHERE hash IN ({ph2}) GROUP BY hash", hashes)
+            hash_to_danger = {r[0]: r[1] for r in c.fetchall() if r[1] is not None}
+            for p, h in path_to_hash.items():
+                if h in hash_to_danger: result[p] = hash_to_danger[h]
+        return result
 
     def get_all_models(self):
         c = self.conn.cursor()
@@ -510,6 +722,11 @@ class DatabaseCache:
             c.execute("DELETE FROM rerank_cache_v2")
         elif cache_type == 'faces':
             c.execute("DELETE FROM face_cache")
+        elif cache_type == 'vacuum':
+            self.conn.commit()
+            state.add_log("Сжатие базы данных (VACUUM)...")
+            self.conn.execute("VACUUM")
+            state.add_log("✅ База данных сжата.")
         self.conn.commit()
 
     def get_all_paths(self):
@@ -527,6 +744,232 @@ class DatabaseCache:
             c.execute(f"DELETE FROM files WHERE path IN ({placeholders})", chunk)
         self.conn.commit()
 
+    def _prune_query_caches(self):
+        """Ограничивает рост sim_cache/rerank_cache_v2: хранит только последние SEARCH_HISTORY_KEEP
+        поисковых запросов. Каждая строка истории — это оценка на КАЖДЫЙ файл коллекции, поэтому
+        без лимита таблицы растут на гигабайты. Сами ИИ-векторы файлов (emb_cache) не трогаются."""
+        c = self.conn.cursor()
+        for table in ('sim_cache', 'rerank_cache_v2'):
+            try:
+                c.execute(f"SELECT COUNT(*) FROM (SELECT DISTINCT model, query FROM {table})")
+                total = c.fetchone()[0]
+                if total <= self.SEARCH_HISTORY_KEEP: continue
+                c.execute(f"SELECT model, query FROM {table} GROUP BY model, query ORDER BY MAX(ts) DESC, MAX(rowid) DESC LIMIT -1 OFFSET ?", (self.SEARCH_HISTORY_KEEP,))
+                stale = c.fetchall()
+                if stale:
+                    c.executemany(f"DELETE FROM {table} WHERE model=? AND query=?", stale)
+                    self.conn.commit()
+                    try: state.add_log(f"🧹 История поиска: удалено {len(stale)} старых запросов из {table} (лимит {self.SEARCH_HISTORY_KEEP}).")
+                    except Exception: pass
+                    self._maybe_vacuum()
+            except sqlite3.Error: pass
+
+    def _maybe_vacuum(self, force=False):
+        """VACUUM только когда в файле БД накопилось много свободных страниц (>30%)."""
+        try:
+            c = self.conn.cursor()
+            c.execute("PRAGMA freelist_count"); freelist = c.fetchone()[0]
+            c.execute("PRAGMA page_count"); pages = c.fetchone()[0]
+            if pages > 0 and (force or freelist / pages > 0.3):
+                c.execute("VACUUM")
+        except sqlite3.Error: pass
+
+    def _auto_compact(self):
+        """Однократная фоновая пересборка 'распухшей' базы.
+        Причина распухания: старый код писал эмбеддинги через torch.save на СРЕЗЕ батч-тензора —
+        pickle сериализует storage всего батча (мегабайты на строку вместо ~8 КБ). Пересборка
+        перезаписывает эмбеддинги и лица сырыми float32-байтами и физически сжимает файл в десятки раз."""
+        try:
+            if load_config().get('emb_blob_v2'): return
+            c = self.conn.cursor()
+            has_bloat = False
+            for probe in ("SELECT 1 FROM emb_cache WHERE substr(features,1,2)=x'504B' LIMIT 1",
+                          "SELECT 1 FROM face_cache WHERE substr(embedding,1,2)=x'504B' LIMIT 1"):
+                try:
+                    c.execute(probe)
+                    if c.fetchone() is not None:
+                        has_bloat = True; break
+                except sqlite3.Error: continue
+            if not has_bloat:
+                save_config({'emb_blob_v2': True})
+                return
+            old_size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
+            msg = f"🚀 Обнаружена распухшая база ({old_size / (1024**3):.1f} ГБ, старый формат эмбеддингов). Запущена фоновая пересборка — НЕ запускайте задачи до её завершения."
+            print(msg); state.add_log(msg)
+            self._rebuild_database()
+            save_config({'emb_blob_v2': True})
+            new_size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
+            msg = f"✅ Пересборка БД завершена: {old_size / (1024**3):.1f} ГБ -> {new_size / (1024**2):.0f} МБ."
+            print(msg); state.add_log(msg)
+        except Exception as e:
+            detail = f"{type(e).__name__}: {e}"
+            print(f"⚠️ Автосжатие БД не удалось: {detail}")
+            traceback.print_exc()
+            try: state.add_log(f"⚠️ Автосжатие БД не удалось: {detail} (база не тронута, попробуйте перезапуск)")
+            except Exception: pass
+
+    @staticmethod
+    def _remove_db_file(path, label):
+        """Удаляет файл БД и его sqlite-сателлиты; при неудаче явно просит удалить вручную."""
+        failed = []
+        for p in (path, path + '-journal', path + '-wal', path + '-shm'):
+            if os.path.exists(p):
+                try: os.remove(p)
+                except Exception: failed.append(p)
+        if failed:
+            try: state.add_log(f"⚠️ Не удалось удалить {label} ({', '.join(failed)}) — закройте приложение и удалите эти файлы вручную.")
+            except Exception: pass
+
+    def _rebuild_database(self):
+        """Строит компактную копию БД в новом файле, проверяет целостность и подменяет старый файл.
+        emb_cache и face_cache перекодируются из старых torch.save-блобов в сырые float32-байты;
+        битый блоб копируется как есть (число строк сохраняется, пересборка не прерывается).
+        sim_cache/rerank_cache_v2 переносятся пустыми (история поиска пересчитается автоматически)."""
+        new_path = self.db_path + '.new'
+        bak_path = self.db_path + '.bak'
+        # Убираем недоделки прошлых запусков; если файл залочен системой — сразу ясная инструкция
+        for p in (new_path, new_path + '-journal', new_path + '-wal', new_path + '-shm'):
+            if os.path.exists(p):
+                try: os.remove(p)
+                except Exception as e:
+                    raise Exception(f"занят файл {p} ({e}); закройте приложение, удалите его вручную и запустите снова")
+
+        conn = self.conn
+        c = conn.cursor()
+        rd = conn.cursor()  # ОТДЕЛЬНЫЙ курсор чтения: раньше SELECT и executemany делили один курсор,
+                            # и executemany сбрасывал SELECT — цикл останавливался после первого чанка
+        c.execute("ATTACH DATABASE ? AS compact", (new_path,))
+        try:
+            # Новый файл одноразовый: журнал не нужен, скорость записи максимальная.
+            # Если процесс оборвётся — недоделанный .new удалится при следующем запуске,
+            # старая база не трогается до успешной финальной подмены.
+            for pragma in ("PRAGMA compact.journal_mode=OFF", "PRAGMA compact.synchronous=OFF", "PRAGMA compact.page_size=8192"):
+                try: c.execute(pragma)
+                except sqlite3.Error: pass
+
+            for ddl in (
+                'CREATE TABLE compact.files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, PRIMARY KEY (hash, path))',
+                'CREATE TABLE compact.phash_cache (hash TEXT PRIMARY KEY, phash TEXT)',
+                'CREATE TABLE compact.emb_cache (model TEXT, hash TEXT, features BLOB, PRIMARY KEY (model, hash))',
+                'CREATE TABLE compact.rerank_cache_v2 (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))',
+                'CREATE TABLE compact.aes_cache (model TEXT, hash TEXT, avg_score REAL, max_score REAL, PRIMARY KEY (model, hash))',
+                'CREATE TABLE compact.sim_cache (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))',
+                'CREATE TABLE compact.nsfw_cache (model TEXT, hash TEXT, top_label TEXT, danger_score REAL, details TEXT, PRIMARY KEY (model, hash))',
+                'CREATE TABLE compact.face_cache (hash TEXT, face_idx INTEGER, embedding BLOB, PRIMARY KEY (hash, face_idx))',
+                'CREATE TABLE compact.tags_cache (model TEXT, hash TEXT, tags TEXT, PRIMARY KEY (model, hash))',
+            ):
+                c.execute(ddl)
+            conn.commit()
+
+            # Сводка по размерам: сразу видно, какая таблица съедает гигабайты.
+            # Средний размер строки — по выборке до 500 строк (полное сканирование блобов
+            # на десятки ГБ заняло бы минуты). Пустые таблицы ПРОПУСКАЕМ: раньше
+            # c.fetchone()[0] на пустой rerank_cache_v2 возвращал None и ронял ВСЮ
+            # пересборку ('NoneType' object is not subscriptable), т.к. except ловил
+            # только sqlite3.Error, а не TypeError.
+            for t in ('emb_cache', 'face_cache', 'sim_cache', 'rerank_cache_v2', 'files', 'phash_cache', 'aes_cache', 'nsfw_cache', 'tags_cache'):
+                try:
+                    c.execute(f"PRAGMA table_info({t})")
+                    cols = [r[1] for r in c.fetchall()]
+                    if not cols: continue
+                    c.execute(f"SELECT COUNT(*) FROM {t}")
+                    n = c.fetchone()[0] or 0
+                    if not n: continue
+                    size_expr = '+'.join(f"LENGTH(COALESCE({col},x''))" for col in cols) or '0'
+                    c.execute(f"SELECT AVG({size_expr}+40) FROM (SELECT {', '.join(cols)} FROM {t} LIMIT 500)")
+                    row = c.fetchone()
+                    avg = (row[0] if row else 0) or 0
+                    if avg:
+                        msg = f"   • {t}: {n} строк, ~{_human_size(avg * n)} всего (оценка по выборке)"
+                        print(msg); state.add_log(msg)
+                except Exception: pass
+
+            # Малые таблицы копируем как есть (по одной — чтобы в логе было видно, где задержка)
+            for t in ('files', 'phash_cache', 'aes_cache', 'nsfw_cache', 'tags_cache'):
+                c.execute(f"INSERT INTO compact.{t} SELECT * FROM {t}")
+                conn.commit()
+
+            # face_cache и emb_cache — с перекодированием блобов в сырые байты.
+            # Чтение — keyset-пагинацией по rowid отдельным курсором, декод — в пуле потоков.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                for t, cols, chunk, recode, label in (
+                    # face_cache: маленький чанк — старые блобы лиц могут весить МБ каждая
+                    # (тот же баг storage-среза батча), большой чанк = гигабайты RAM
+                    ('face_cache', 'hash, face_idx, embedding', 200, _recode_face_row, 'лица'),
+                    ('emb_cache', 'model, hash, features', 500, _recode_feature_row, 'эмбеддинги'),
+                ):
+                    c.execute(f"SELECT COUNT(*) FROM {t}")
+                    total = c.fetchone()[0]
+                    if not total: continue
+                    done, last_rowid, t0, last_log = 0, 0, time.time(), 0.0
+                    while True:
+                        rows = rd.execute(f"SELECT rowid, {cols} FROM {t} WHERE rowid > ? ORDER BY rowid LIMIT {chunk}", (last_rowid,)).fetchall()
+                        if not rows: break
+                        last_rowid = rows[-1][0]
+                        recoded = list(pool.map(recode, [r[1:] for r in rows], chunksize=64))
+                        c.executemany(f"INSERT OR REPLACE INTO compact.{t} ({cols}) VALUES (?, ?, ?)", recoded)
+                        conn.commit()
+                        done += len(rows)
+                        now = time.time()
+                        if done >= total or now - last_log >= 15.0:
+                            last_log = now
+                            el = now - t0
+                            rate = done / el if el > 0 else 0
+                            eta = (total - done) / rate if rate > 0 else 0
+                            try: new_sz = os.path.getsize(new_path)
+                            except OSError: new_sz = 0
+                            msg = f"📦 Пересборка БД: {label} {done}/{total} ({done * 100 // total}%, осталось ~{eta / 60:.1f} мин, новая база: {_human_size(new_sz)})..."
+                            print(msg); state.add_log(msg)
+
+            # Индексы
+            c.execute('CREATE INDEX compact.idx_files_path ON files(path)')
+            c.execute('CREATE INDEX compact.idx_nsfw_hash ON nsfw_cache(hash)')
+            c.execute('CREATE INDEX compact.idx_emb_hash ON emb_cache(hash)')
+            c.execute('CREATE INDEX compact.idx_face_hash ON face_cache(hash)')
+            c.execute('CREATE INDEX compact.idx_tags_hash ON tags_cache(hash)')
+
+            # Проверки перед подменой
+            c.execute("PRAGMA compact.integrity_check")
+            res = c.fetchone()[0]
+            if res != 'ok': raise Exception(f"integrity_check новой базы: {res}")
+            for t in ('emb_cache', 'files', 'face_cache', 'tags_cache', 'nsfw_cache', 'aes_cache', 'phash_cache'):
+                c.execute(f"SELECT COUNT(*) FROM {t}"); old_n = c.fetchone()[0]
+                c.execute(f"SELECT COUNT(*) FROM compact.{t}"); new_n = c.fetchone()[0]
+                if old_n != new_n: raise Exception(f"Расхождение строк в {t}: {old_n} != {new_n}")
+            conn.commit()
+            c.execute("DETACH DATABASE compact")
+        except Exception:
+            try: conn.rollback()
+            except Exception: pass
+            try:
+                c.execute("DETACH DATABASE compact")
+            except Exception: pass
+            self._remove_db_file(new_path, "временный файл пересборки")
+            raise
+
+        # Подмена файла (короткое окно, когда соединение закрыто)
+        conn.close()
+        try:
+            os.replace(self.db_path, bak_path)
+            os.replace(new_path, self.db_path)
+        except Exception:
+            # Пытаемся вернуть всё как было
+            if os.path.exists(bak_path) and not os.path.exists(self.db_path):
+                os.replace(bak_path, self.db_path)
+            raise
+        finally:
+            # Сателлиты старого файла могли остаться (нечистое закрытие) — с новым файлом
+            # они несовместимы, поэтому убираем до переподключения
+            for p in (self.db_path + '-wal', self.db_path + '-shm'):
+                if os.path.exists(p):
+                    try: os.remove(p)
+                    except Exception: pass
+            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._apply_pragmas()
+            self._migrate_if_needed()
+            self._init_tables()
+        self._remove_db_file(bak_path, "старую базу-бэкап")
+
     def close(self): self.conn.close()
 
 class FilesCache:
@@ -542,7 +985,8 @@ class FilesCache:
 
     def save_cache(self):
         with open(self.FILE_NAME, 'w', encoding='utf-8') as f:
-            json.dump(self._data, f, indent=4)
+            # Компактный JSON: без indent файл индекса в разы меньше и пишется быстрее
+            json.dump(self._data, f, separators=(',', ':'))
 
     def list_files(self, directory):
         return self._data.get(directory, None)
@@ -593,21 +1037,23 @@ class MediaCache:
             cached = self.cache[cache_key]
             return[self._decompress_img(b) for b in cached] if self.compress else cached
         try:
-            frames =[]
-            with av.open(path) as container:
-                stream = container.streams.video[0]
-                total_frames = stream.frames or 100
-                num_extract = max(1, video_frames)
-                step = max(1, total_frames // num_extract)
-                target_indices = {min(i * step, total_frames - 1) for i in range(num_extract)}
-                
-                extracted =[]
-                for i, frame in enumerate(container.decode(video=0)):
-                    if i in target_indices:
-                        extracted.append(frame.to_image().convert("RGB"))
-                        target_indices.remove(i)
-                    if not target_indices: break
+            num_extract = max(1, video_frames)
+            extracted = self._extract_frames_by_time(path, num_extract)
+            if extracted is None:
+                # Фолбэк: последовательное декодирование (старое поведение)
+                extracted = []
+                with av.open(path) as container:
+                    stream = container.streams.video[0]
+                    total_frames = stream.frames or 100
+                    step = max(1, total_frames // num_extract)
+                    target_indices = {min(i * step, total_frames - 1) for i in range(num_extract)}
                     
+                    for i, frame in enumerate(container.decode(video=0)):
+                        if i in target_indices:
+                            extracted.append(frame.to_image().convert("RGB"))
+                            target_indices.remove(i)
+                        if not target_indices: break
+                        
             if not extracted: return None
             while len(extracted) < num_extract: extracted.append(extracted[-1])
             new_w, new_h = self._get_bucket_size(extracted[0].width, extracted[0].height, max_dim)
@@ -615,6 +1061,40 @@ class MediaCache:
             if self.enabled:
                 self.cache[cache_key] =[self._compress_img(img) for img in resized] if self.compress else resized
             return resized
+        except Exception:
+            return None
+
+    def _extract_frames_by_time(self, path, num_extract):
+        """Быстрое извлечение N равномерных кадров через seek по времени, без декодирования всего файла.
+        Для длинного видео это в разы быстрее (не раскодируем гигабайты кадров ради 4-10 сэмплов).
+        Возвращает None, если длительность неизвестна (тогда вызывающий код уходит в полный фолбэк)."""
+        try:
+            with av.open(path) as container:
+                stream = container.streams.video[0]
+                duration = container.duration
+                if (duration is None or duration <= 0) and stream.duration is not None and stream.time_base is not None:
+                    duration = int(float(stream.duration * stream.time_base) * av.time_base)
+                if not duration or duration <= 0:
+                    return None
+                tb = float(stream.time_base) if stream.time_base else (1.0 / av.time_base)
+                dur_s = duration / av.time_base
+                extracted = []
+                for i in range(num_extract):
+                    t_s = dur_s * (i + 0.5) / num_extract
+                    target_pts = int(t_s / tb)
+                    got = None
+                    try:
+                        container.seek(target_pts, stream=stream, backward=True)
+                        # Декодируем от ключевого кадра до ближайшего к цели
+                        for frame in container.decode(video=0):
+                            got = frame
+                            if frame.pts is not None and frame.pts >= target_pts:
+                                break
+                    except Exception:
+                        got = None
+                    if got is not None:
+                        extracted.append(got.to_image().convert("RGB"))
+                return extracted if extracted else None
         except Exception:
             return None
 
@@ -633,6 +1113,8 @@ class SearchEngine:
         self.model_kwargs = {"torch_dtype": torch.bfloat16, "attn_implementation": "sdpa"} if self.device == "cuda" else {}
         self.embedding_model = None
         self.current_emb_model_state = None
+        self.rerank_model = None
+        self.current_rerank_state = None
         self.emb_size = 512
         self.rerank_size = 800
         self.video_frames = 4
@@ -660,6 +1142,30 @@ class SearchEngine:
             self.current_emb_model_state = None
             gc.collect()
             if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    def _unload_rerank_model(self):
+        if self.rerank_model is not None:
+            self.log(f"Выгрузка reranker из VRAM...")
+            del self.rerank_model
+            self.rerank_model = None
+            self.current_rerank_state = None
+            gc.collect()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    def _get_rerank_model(self, rerank_model_name):
+        """Кэшируемый загрузчик reranker'а: модель грузится один раз и остаётся в VRAM,
+        пока не понадобится другая модель (раньше CrossEncoder пересоздавался на КАЖДЫЙ поиск)."""
+        current_state = f"{rerank_model_name}_{self.quant_mode}"
+        if self.current_rerank_state != current_state or self.rerank_model is None:
+            self._unload_embedding_model()
+            self._unload_rerank_model()
+            kwargs = dict(self.model_kwargs)
+            kwargs = self._apply_quantization(kwargs)
+            local_path = self._download_model(rerank_model_name)
+            self.log(f"Загрузка reranker {rerank_model_name} в VRAM...")
+            self.rerank_model = CrossEncoder(local_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
+            self.current_rerank_state = current_state
+        return self.rerank_model
 
     def _apply_quantization(self, kwargs):
         if self.quant_mode != "None" and self.device == "cuda":
@@ -731,6 +1237,7 @@ class SearchEngine:
         current_state = f"{model_name}_{self.quant_mode}"
         if self.current_emb_model_state != current_state or self.embedding_model is None:
             self._unload_embedding_model()
+            self._unload_rerank_model()
             kwargs = dict(self.model_kwargs)
             kwargs = self._apply_quantization(kwargs)
 
@@ -849,9 +1356,11 @@ class SearchEngine:
                         if c_weight + weight > batch_size and len(c_docs) > 0:
                             try:
                                 feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
+                                batch_rows =[]
                                 for p, feats in zip(c_paths, feats_batch):
                                     h = path_to_hash.get(p)
-                                    if h: self.db_cache.save_image_features(cache_key, h, feats)
+                                    if h: batch_rows.append((h, feats))
+                                self.db_cache.save_image_features_batch(cache_key, batch_rows)
                             except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
                             
                             processed_count += len(c_paths)
@@ -865,9 +1374,11 @@ class SearchEngine:
                     if len(c_docs) > 0 and not self.cancel_flag:
                         try:
                             feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
+                            batch_rows =[]
                             for p, feats in zip(c_paths, feats_batch):
                                 h = path_to_hash.get(p)
-                                if h: self.db_cache.save_image_features(cache_key, h, feats)
+                                if h: batch_rows.append((h, feats))
+                            self.db_cache.save_image_features_batch(cache_key, batch_rows)
                         except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
                             
                         processed_count += len(c_paths)
@@ -907,21 +1418,49 @@ class SearchEngine:
 
         model = self._get_embedding_model(emb_model_name)
         self.log("Конвертация запроса в эмбеддинг...")
-        query_emb = model.encode(query_input, convert_to_tensor=True).cpu()
+        query_emb = model.encode(query_input, convert_to_tensor=True).cpu().float()
+        q_vec = query_emb.numpy().astype(np.float32, copy=False).flatten()
+        q_norm = max(float(np.linalg.norm(q_vec)), 1e-08)
+        qn = q_vec / q_norm
 
+        # БЫСТРАЯ МАТЕМАТИКА: читаем эмбеддинги чанками и считаем косинусное сходство МАТРИЦЕЙ.
+        # Раньше здесь был пофайловый torch.load + cos_sim на одну пару + .item() — сотни тысяч
+        # мелких операций. Результат тот же (нормализация + скалярное произведение), но в ~100 раз быстрее.
+        COMPARE_CHUNK = 8192
         sims_to_save_hashes, sims_to_save_scores = [],[]
+        processed_feats = 0
         
-        for file_path in paths_needing_sims:
+        for i in range(0, len(paths_needing_sims), COMPARE_CHUNK):
             if self.cancel_flag: break
-            h = path_to_hash.get(file_path)
-            features = self.db_cache.get_image_features(cache_key, h)
-            if features is not None:
-                sim = float(util.cos_sim(query_emb, features).item())
-                results_phase1.append((sim, file_path))
-                sims_to_save_hashes.append(h)
-                sims_to_save_scores.append(sim)
-            else: 
-                paths_needing_features.append(file_path)
+            chunk = paths_needing_sims[i:i + COMPARE_CHUNK]
+            chunk_hashes = [path_to_hash.get(p) for p in chunk]
+            features_map = self.db_cache.get_image_features_batch(cache_key, [h for h in chunk_hashes if h])
+            if not features_map:
+                paths_needing_features.extend(chunk)
+                continue
+            rows, c_paths_chunk = [],[]
+            for p, h in zip(chunk, chunk_hashes):
+                if h is not None and h in features_map:
+                    rows.append(features_map[h])
+                    c_paths_chunk.append(p)
+                else:
+                    paths_needing_features.append(p)
+            if not rows: continue
+            try:
+                X = np.stack(rows).astype(np.float32, copy=False)
+                norms = np.linalg.norm(X, axis=1, keepdims=True)
+                np.maximum(norms, 1e-08, out=norms)
+                sims_chunk = (X / norms @ qn).astype(np.float32)
+                for p, h, s in zip(c_paths_chunk, [path_to_hash[p] for p in c_paths_chunk], sims_chunk.tolist()):
+                    s = float(s)
+                    results_phase1.append((s, p))
+                    sims_to_save_hashes.append(h)
+                    sims_to_save_scores.append(s)
+            except Exception as e:
+                self.log(f"Ошибка батч-сравнения: {e}")
+                paths_needing_features.extend(c_paths_chunk)
+            processed_feats += len(c_paths_chunk)
+            self.progress(0.1 + 0.05 * processed_feats / max(1, len(paths_needing_sims)), f"Сравнение с кэшем ({processed_feats}/{len(paths_needing_sims)})...")
 
         if sims_to_save_hashes and not self.cancel_flag:
             self.db_cache.save_query_sims(cache_key, raw_query, sims_to_save_hashes, sims_to_save_scores)
@@ -958,16 +1497,21 @@ class SearchEngine:
                     for path, doc, weight in items:
                         if c_weight + weight > batch_size and len(c_docs) > 0:
                             try:
-                                feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
-                                sims_to_save, c_hashes = [],[]
-                                for p, feats in zip(c_paths, feats_batch):
+                                feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu().float()
+                                X = feats_batch.numpy().astype(np.float32, copy=False)
+                                norms = np.linalg.norm(X, axis=1, keepdims=True)
+                                np.maximum(norms, 1e-08, out=norms)
+                                sims_batch = (X / norms @ qn).astype(np.float32)
+                                batch_rows, c_hashes, sims_to_save = [],[],[]
+                                for p, feats, sim in zip(c_paths, feats_batch, sims_batch):
                                     h = path_to_hash.get(p)
                                     if h:
-                                        self.db_cache.save_image_features(cache_key, h, feats)
-                                        sim = float(util.cos_sim(query_emb, feats).item())
-                                        sims_to_save.append(sim)
+                                        batch_rows.append((h, feats))
                                         c_hashes.append(h)
+                                        sim = float(sim)
+                                        sims_to_save.append(sim)
                                         results_phase1.append((sim, p))
+                                self.db_cache.save_image_features_batch(cache_key, batch_rows)
                                 self.db_cache.save_query_sims(cache_key, raw_query, c_hashes, sims_to_save)
                             except Exception as e: self.log(f"Ошибка батча: {e}")
                             
@@ -981,16 +1525,21 @@ class SearchEngine:
                         
                     if len(c_docs) > 0 and not self.cancel_flag:
                         try:
-                            feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu()
-                            sims_to_save, c_hashes = [],[]
-                            for p, feats in zip(c_paths, feats_batch):
+                            feats_batch = model.encode(c_docs, batch_size=len(c_docs), convert_to_tensor=True).cpu().float()
+                            X = feats_batch.numpy().astype(np.float32, copy=False)
+                            norms = np.linalg.norm(X, axis=1, keepdims=True)
+                            np.maximum(norms, 1e-08, out=norms)
+                            sims_batch = (X / norms @ qn).astype(np.float32)
+                            batch_rows, c_hashes, sims_to_save = [],[],[]
+                            for p, feats, sim in zip(c_paths, feats_batch, sims_batch):
                                 h = path_to_hash.get(p)
                                 if h:
-                                    self.db_cache.save_image_features(cache_key, h, feats)
-                                    sim = float(util.cos_sim(query_emb, feats).item())
-                                    sims_to_save.append(sim)
+                                    batch_rows.append((h, feats))
                                     c_hashes.append(h)
+                                    sim = float(sim)
+                                    sims_to_save.append(sim)
                                     results_phase1.append((sim, p))
+                            self.db_cache.save_image_features_batch(cache_key, batch_rows)
                             self.db_cache.save_query_sims(cache_key, raw_query, c_hashes, sims_to_save)
                         except Exception as e: self.log(f"Ошибка батча (остаток): {e}")
                             
@@ -1022,32 +1571,26 @@ class SearchEngine:
                     paths_to_compute.append(fp)
                     
         if docs_to_compute and not self.cancel_flag:
-            self._unload_embedding_model()
             self.log(f"Reranker: глубокая обработка {len(docs_to_compute)} кандидатов...")
-            kwargs = dict(self.model_kwargs)
-            kwargs = self._apply_quantization(kwargs)
-            local_path = self._download_model(rerank_model_name)
-            reranker = CrossEncoder(local_path, device=self.device, model_kwargs=kwargs, trust_remote_code=True)
+            reranker = self._get_rerank_model(rerank_model_name)
             
-            chunk_size = 4
+            chunk_size = 16
             processed, len_total = 0, len(docs_to_compute)
             for i in range(0, len_total, chunk_size):
                 if self.cancel_flag: break
                 c_docs, c_paths = docs_to_compute[i:i+chunk_size], paths_to_compute[i:i+chunk_size]
                 rankings = reranker.rank(query_input, c_docs, batch_size=len(c_docs))
+                score_rows =[]
                 for rank in rankings:
                     s = float(rank['score'])
                     fp = c_paths[rank['corpus_id']]
                     h = path_to_hash.get(fp)
-                    if h: self.db_cache.save_rerank_score(cache_key, raw_query, h, s)
+                    if h: score_rows.append((h, s))
                     if s >= min_score: final_results.append((s, fp))
-                    
+                self.db_cache.save_rerank_scores_batch(cache_key, raw_query, score_rows)
+                
                 processed += len(c_docs)
                 self.progress(0.8 + 0.2 * (processed / len_total), f"Rerank ({processed}/{len_total})...")
-                
-            del reranker
-            gc.collect()
-            if torch.cuda.is_available(): torch.cuda.empty_cache()
 
         final_results.sort(key=lambda x: x[0], reverse=True)
         return final_results
@@ -1073,6 +1616,7 @@ class AestheticEngine:
         current_state = f"v2_5_{self.quant_mode}"
         if self.model is None or self.current_model_state != current_state:
             self.unload()
+            self.se._unload_rerank_model()
             state.add_log(f"Загрузка модели Aesthetic Predictor на {self.device}...")
             # Принудительная скачка модели в локальную папку моделей
             kwargs = {
@@ -1183,10 +1727,12 @@ class AestheticEngine:
                     pixel_values = self.preprocessor(images=batch_images, return_tensors="pt").pixel_values.to(self.dtype).to(self.device)
                     with torch.inference_mode():
                         logits = self.model(pixel_values).logits.flatten().float().cpu().tolist()
+                    aes_rows =[]
                     for score, p in zip(logits, batch_paths):
                         h_val = path_to_hash.get(p)
-                        if h_val: self.db_cache.save_aesthetic_score(cache_key_img, h_val, score, score)
+                        if h_val: aes_rows.append((h_val, score, score))
                         results.append((score, p, score))
+                    self.db_cache.save_aesthetic_scores_batch(cache_key_img, aes_rows)
                 except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                 batch_images, batch_paths =[],[]
 
@@ -1221,6 +1767,7 @@ class AestheticEngine:
                         all_scores.extend(logits)
                         
                     idx = 0
+                    aes_rows =[]
                     for path, count in zip(batch_paths, batch_frame_counts):
                         vid_scores = all_scores[idx : idx + count]
                         idx += count
@@ -1228,8 +1775,9 @@ class AestheticEngine:
                             avg_s = sum(vid_scores) / len(vid_scores)
                             max_s = max(vid_scores)
                             h_val = path_to_hash.get(path)
-                            if h_val: self.db_cache.save_aesthetic_score(cache_key_vid, h_val, avg_s, max_s)
+                            if h_val: aes_rows.append((h_val, avg_s, max_s))
                             results.append((avg_s, path, max_s))
+                    self.db_cache.save_aesthetic_scores_batch(cache_key_vid, aes_rows)
                 except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                 batch_images, batch_frame_counts, batch_paths = [], [],[]
 
@@ -1255,14 +1803,18 @@ class NsfwEngine:
         current_state = f"{model_name}_{self.quant_mode}"
         if self.model is None or self.current_model_state != current_state:
             self.unload()
+            self.se._unload_rerank_model()
             state.add_log(f"Загрузка NSFW модели {model_name} на {self.device}...")
             
             local_dir = os.path.join(current_dir, "models", model_name.replace("/", "_"))
             if not os.path.exists(local_dir) or not os.listdir(local_dir):
                 state.add_log(f"Скачивание модели {model_name}...")
-                snapshot_download(repo_id=model_name, local_dir=local_dir, local_dir_use_symlinks=False)
+                try:
+                    snapshot_download(repo_id=model_name, local_dir=local_dir, local_dir_use_symlinks=False)
+                except TypeError:
+                    snapshot_download(repo_id=model_name, local_dir=local_dir)
                 
-                if["strangerguardhf", "prithivmlmods"] in model_name.lower():
+                if any(s in model_name.lower() for s in ("strangerguardhf", "prithivmlmods")):
                     for item in os.listdir(local_dir):
                         if item.startswith("checkpoint-"):
                             chk_path = os.path.join(local_dir, item)
@@ -1381,14 +1933,16 @@ class NsfwEngine:
                         logits = self.model(**inputs).logits
                     probs = torch.nn.functional.softmax(logits, dim=-1).cpu()
                     
+                    nsfw_rows =[]
                     for j, p in enumerate(batch_paths):
                         prob_dist = probs[j]
                         top_label = self.model.config.id2label[prob_dist.argmax(-1).item()]
                         details = {self.model.config.id2label[idx]: float(val) for idx, val in enumerate(prob_dist)}
                         danger = self.compute_danger(details)
                         h_val = path_to_hash.get(p)
-                        if h_val: self.db_cache.save_nsfw_score(cache_key, h_val, top_label, danger, details)
+                        if h_val: nsfw_rows.append((h_val, top_label, danger, details))
                         results.append((danger, p, top_label, details))
+                    self.db_cache.save_nsfw_scores_batch(cache_key, nsfw_rows)
                 except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                 batch_images, batch_paths = [],[]
 
@@ -1424,6 +1978,7 @@ class NsfwEngine:
                         all_probs.extend(torch.nn.functional.softmax(logits, dim=-1).cpu())
                     
                     idx = 0
+                    nsfw_rows =[]
                     for p, count in zip(batch_paths, batch_frame_counts):
                         vid_probs = torch.stack(all_probs[idx : idx + count])
                         idx += count
@@ -1433,8 +1988,9 @@ class NsfwEngine:
                         danger = self.compute_danger(details)
                         
                         h_val = path_to_hash.get(p)
-                        if h_val: self.db_cache.save_nsfw_score(cache_key, h_val, top_label, danger, details)
+                        if h_val: nsfw_rows.append((h_val, top_label, danger, details))
                         results.append((danger, p, top_label, details))
+                    self.db_cache.save_nsfw_scores_batch(cache_key, nsfw_rows)
                 except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                 batch_images, batch_frame_counts, batch_paths = [], [], []
 
@@ -1456,6 +2012,7 @@ class FaceEngine:
             raise Exception("InsightFace не установлен! Установите: pip install insightface onnxruntime-gpu")
             
         if self.app is None:
+            self.se._unload_rerank_model()
             state.add_log(f"Загрузка InsightFace (buffalo_l) на {self.device}...")
             model_dir = os.path.join(current_dir, "models", "insightface")
             os.makedirs(model_dir, exist_ok=True)
@@ -1593,6 +2150,7 @@ class TagEngine:
             return
 
         self.unload()
+        self.se._unload_rerank_model()
         state.add_log(f"Загрузка Tag-модели {model_repo} на {self.device}...")
         
         try:
@@ -1869,7 +2427,6 @@ class TagEngine:
         # --- ОБРАБОТКА ВИДЕО ---
         batch_images, batch_frame_counts, batch_paths = [], [],[]
         for i, vid_path in enumerate(videos_to_process):
-            time.sleep(0.002)
             if not state.is_processing: break
             state.status_text = f"Теги видео: {Path(vid_path).name} ({i+1}/{len(videos_to_process)})"
             
@@ -1881,10 +2438,12 @@ class TagEngine:
                     batch_frame_counts.append(len(frames))
                 else:
                     state.add_log(f"⚠️ Ошибка: не удалось извлечь кадры из {Path(vid_path).name}")
-                    self.db_cache.save_tags(cache_key, vid_path, {})
+                    h_val = path_to_hash.get(vid_path)
+                    if h_val: self.db_cache.save_tags(cache_key, h_val, {})
             except Exception as e:
                 state.add_log(f"⚠️ Ошибка загрузки видео {Path(vid_path).name}: {e}")
-                self.db_cache.save_tags(cache_key, vid_path, {})
+                h_val = path_to_hash.get(vid_path)
+                if h_val: self.db_cache.save_tags(cache_key, h_val, {})
 
             if len(batch_images) >= self.batch_size or (i == len(videos_to_process) - 1 and batch_images):
                 state.progress = (i + 1) / max(1, len(videos_to_process))
@@ -2055,38 +2614,72 @@ class DuplicatesEngine:
         total = len(hash_list)
         last_update = time.time()
         
-        for i in range(total):
+        # МУЛЬТИИНДЕКСНОЕ ХЕШИРОВАНИЕ (Manku et al., точный алгоритм) + векторизация NumPy:
+        # 64-битный pHash делится на (threshold+1) сегментов. Если два хеша отличаются
+        # максимум threshold битами, минимум один сегмент у них ОБЯЗАН совпасть (принцип
+        # Дирихле). Совпадения сегментов ищем бинпоиском по отсортированным numpy-массивам,
+        # расстояние Хэмминга считаем векторно (XOR + popcount), и каждый союз в union-find
+        # подкреплен реально проверенной парой. Результат ИДЕНТИЧЕН полному перебору O(N^2),
+        # но занимает секунды вместо часов.
+        thr = max(0, min(int(threshold), 63))
+        n_chunks = thr + 1
+        base_bits = 64 // n_chunks
+        extra_bits = 64 % n_chunks
+        chunk_shifts, chunk_masks = [], []
+        _off = 0
+        for _ci in range(n_chunks):
+            _cb = base_bits + (1 if _ci < extra_bits else 0)
+            chunk_shifts.append(_off)
+            chunk_masks.append(((1 << _cb) - 1) << _off)
+            _off += _cb
+        
+        # Плоский массив всех значений хешей + позиция владельца в owner_hashes
+        owner_hashes = list(hash_objs.keys())
+        all_vals, all_owner_pos = [], []
+        for _pos, _h in enumerate(owner_hashes):
+            for _v in hash_objs[_h]:
+                all_vals.append(_v)
+                all_owner_pos.append(_pos)
+        vals_arr = np.array(all_vals, dtype=np.uint64)
+        owners_arr = np.array(all_owner_pos, dtype=np.int64)
+        
+        # Для каждого сегмента: ключи сегментов, отсортированные вместе с исходными индексами
+        sorted_keys_c, sorted_idx_c = {}, {}
+        for _ci in range(n_chunks):
+            _keys = (vals_arr & np.uint64(chunk_masks[_ci])) >> np.uint64(chunk_shifts[_ci])
+            _order = np.argsort(_keys, kind='stable')
+            sorted_keys_c[_ci] = _keys[_order]
+            sorted_idx_c[_ci] = _order
+        
+        processed = 0
+        for _pos, h1 in enumerate(owner_hashes):
             if self.se.cancel_flag: break
-            h1 = hash_list[i]
-            obj1_list = hash_objs[h1]
-            
-            for j in range(i+1, total):
-                h2 = hash_list[j]
-                obj2_list = hash_objs[h2]
-                
-                # Матричное сравнение Картинка<->Видео (если дистанция <= порогу хоть для 1 пары -> дубликат)
-                match = False
-                for val1 in obj1_list:
-                    for val2 in obj2_list:
-                        # Используем bit_count (Python 3.10+) или фолбэк для старых версий
-                        try:
-                            dist = (val1 ^ val2).bit_count()
-                        except AttributeError:
-                            dist = bin(val1 ^ val2).count('1')
-                            
-                        if dist <= threshold:
-                            match = True
-                            break
-                    if match: break
+            root1 = find(h1)
+            for v in hash_objs[h1]:
+                v64 = np.uint64(v)
+                for _ci in range(n_chunks):
+                    _key = (v64 & np.uint64(chunk_masks[_ci])) >> np.uint64(chunk_shifts[_ci])
+                    _sk = sorted_keys_c[_ci]
+                    _lo = np.searchsorted(_sk, _key, side='left')
+                    if _lo >= _sk.shape[0] or _sk[_lo] != _key: continue
+                    _hi = np.searchsorted(_sk, _key, side='right')
+                    _sel = sorted_idx_c[_ci][_lo:_hi]
+                    # Векторная проверка Хэмминга прямо по совпавшему сегменту
+                    _d = _popcount_u64(np.bitwise_xor(vals_arr[_sel], v64))
+                    _matched = _sel[_d <= threshold]
+                    for _p in _matched.tolist():
+                        h2 = owner_hashes[owners_arr[_p]]
+                        if h2 == h1: continue
+                        if find(h2) == root1: continue
+                        union(h1, h2)
+                        root1 = find(h1)
                         
-                if match:
-                    union(h1, h2)
-                    
+            processed += 1
             if time.time() - last_update > 0.5:
-                state.progress = i / max(1, total)
+                state.progress = processed / max(1, total)
                 last_update = time.time()
                 time.sleep(0.002)
-                    
+        
         groups = defaultdict(list)
         for p in files:
             h = path_to_hash.get(p)
@@ -2126,8 +2719,8 @@ class ClusteringEngine:
             c.execute(f"SELECT hash, features FROM emb_cache WHERE model=? AND hash IN ({ph})",[cache_key] + chunk)
             for row in c.fetchall():
                 try:
-                    feat_tensor = torch.load(io.BytesIO(row[1]), weights_only=False)
-                    emb_dict[row[0]] = feat_tensor.float().cpu().numpy().flatten()
+                    decoded = decode_features_blob(row[1])
+                    if decoded is not None: emb_dict[row[0]] = decoded.astype(np.float32, copy=False).flatten()
                 except Exception as e: pass
 
         valid_paths =[]
@@ -2167,8 +2760,8 @@ class ClusteringEngine:
                 c.execute(f"SELECT hash, features FROM emb_cache WHERE model=? AND hash IN ({ph})",[cache_key] + chunk_hashes)
                 for row in c.fetchall():
                     try:
-                        feat_tensor = torch.load(io.BytesIO(row[1]), weights_only=False)
-                        emb_dict[row[0]] = feat_tensor.float().cpu().numpy().flatten()
+                        decoded = decode_features_blob(row[1])
+                        if decoded is not None: emb_dict[row[0]] = decoded.astype(np.float32, copy=False).flatten()
                     except Exception: pass
                         
             for p in missing_paths:
@@ -2181,6 +2774,7 @@ class ClusteringEngine:
             raise Exception("Не удалось получить эмбеддинги для кластеризации. Возможно, файлы повреждены.")
 
         self.se._unload_embedding_model()
+        self.se._unload_rerank_model()
 
         state.add_log(f"Найдено {len(valid_paths)} файлов. Обработка математического пространства...")
         
@@ -2296,8 +2890,8 @@ class AppState:
         self.progress = 0.0
         self.status_text = "Готов к работе"
         
-        self.logs =[]
-        self.full_log_history =[]
+        self.logs = deque(maxlen=500)
+        self.full_log_history = deque(maxlen=5000)
         self.current_tab = 'Search'
 
         # Глобальные настройки
@@ -2575,6 +3169,7 @@ async def index_page():
                 ui.button('NSFW и Эстетика', on_click=lambda: _clear_cache('nsfw_aes', 'NSFW/Эстетики')).props('outline color=red').classes('w-full')
                 ui.button('История поиска', on_click=lambda: _clear_cache('search_history', 'Истории поиска')).props('outline color=blue').classes('w-full').tooltip('Удаляет текстовые запросы (сами ИИ-векторы файлов останутся)')
                 ui.button('Лица (InsightFace)', on_click=lambda: _clear_cache('faces', 'Лиц')).props('outline color=teal').classes('w-full')
+                ui.button('Сжать базу (VACUUM)', on_click=lambda: _clear_cache('vacuum', 'База сжата')).props('outline color=green').classes('w-full').tooltip('Физически уменьшает файл image_cache.db после удалений')
                 ui.label('Освобождает место в БД. После очистки нажмите "Сжать базу", чтобы файл .db уменьшился на диске.').classes('text-[10px] text-gray-500 col-span-2 leading-tight')
 
             async def cleanup_dead_links():
@@ -4097,6 +4692,13 @@ async def index_page():
                         with ui.row().classes('w-full gap-2 px-2 pb-2'):
                             search_quant_mode = ui.select(['None', '8-bit', '4-bit'], value=cfg.get('search_quant_mode', 'None'), label='Квант').classes('w-[45%]')
                             min_score = ui.number('Мин Score', value=cfg.get('min_score', 0.25), format='%.2f', step=0.05).classes('w-[45%]')
+                        sage_cb = ui.checkbox('SageAttention (быстрее, немного меняет эмбеддинги)', value=cfg.get('sage_attention', False)) \
+                            .props('dense').classes('text-xs text-gray-400 px-2 pb-2')
+                        def _toggle_sage(e):
+                            save_config({'sage_attention': e.value})
+                            if e.value: apply_sage_attention()
+                            else: restore_sdpa()
+                        sage_cb.on_value_change(_toggle_sage)
                         
                         with ui.column().classes('w-full gap-0 px-2 pb-2 pt-2 border-t border-gray-700'):
                             search_nsfw_filter = ui.toggle(['Все', 'Только SFW', 'Только NSFW'], value=cfg.get('search_nsfw_filter', 'Все')).classes('w-full text-xs mb-1')
@@ -4151,9 +4753,10 @@ async def index_page():
                                 cands = search_engine.phase2_rerank(inp_query.value, q_rank, cands, float(min_score.value), rerank_model.value)
 
                             if search_nsfw_filter.value != 'Все':
+                                danger_map = search_engine.db_cache.get_max_danger_scores([path for _, path in cands])
                                 filtered_cands =[]
                                 for score, path in cands:
-                                    danger = search_engine.db_cache.get_max_danger_score(path)
+                                    danger = danger_map.get(path, -1.0)
                                     if danger == -1.0:
                                         if search_strict_nsfw.value: continue
                                         else:
@@ -4258,10 +4861,11 @@ async def index_page():
                             res = aesthetic_engine.evaluate_media(rate_dir.value, tuple(exts))
 
                             if aes_nsfw_filter.value != 'Все':
+                                danger_map = aesthetic_engine.db_cache.get_max_danger_scores([item[1] for item in res])
                                 filtered_res =[]
                                 for item in res:
                                     path = item[1] 
-                                    danger = aesthetic_engine.db_cache.get_max_danger_score(path)
+                                    danger = danger_map.get(path, -1.0)
                                     if danger == -1.0: 
                                         if aes_strict_nsfw.value: continue
                                         else:
@@ -5422,6 +6026,11 @@ if __name__ in {"__main__", "__mp_main__"}:
     parser.add_argument('--port', type=int, default=8190, help='Порт сервера')
     
     args, unknown = parser.parse_known_args()
+
+    # SageAttention включается ТОЛЬКО если явно включен в настройках вкладки поиска:
+    # это приближённое внимание и оно немного меняет векторы эмбеддингов (по умолчанию выкл).
+    if load_config().get('sage_attention'):
+        apply_sage_attention()
 
     if args.server_only:
         print(f"🌐 Режим сервера активирован. Откройте в браузере: http://{args.host}:{args.port}")
