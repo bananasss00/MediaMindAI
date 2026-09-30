@@ -1265,6 +1265,10 @@ class FilesCache:
     def list_files(self, directory):
         return self._data.get(directory, None)
 
+# Потоки декодирования в движках (PIL/PyAV отпускают GIL): 2 -> до 4 — GPU успевает больше.
+# RAM по-прежнему ограничена окном фьючерсов (batch*2), растёт только параллелизм распаковки.
+_DEC_WORKERS = max(2, min(4, (os.cpu_count() or 4)))
+
 class MediaCache:
     # Потолок RAM при включённом кэше декодированных медиа: при превышении вытесняются
     # самые старые записи (LRU) — иначе на большой библиотеке кэш растёт неограниченно
@@ -1320,7 +1324,16 @@ class MediaCache:
             if cached is not None:
                 return self._decompress_img(cached) if self.compress else cached
         try:
-            image = Image.open(path).convert("RGB")
+            image = Image.open(path)
+            # JPEG/MPO: декод сразу в уменьшенном масштабе (DCT 1/2..1/8) — в 2-4 раза быстрее
+            # распаковка и в разы меньше RAM на больших фото; итог всё равно приводится
+            # к bucket-размеру, поэтому результаты моделей не меняются.
+            try:
+                if image.format in ("JPEG", "MPO") and max(image.width, image.height) > max_dim:
+                    image.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+            image = image.convert("RGB")
             new_w, new_h = self._get_bucket_size(image.width, image.height, max_dim)
             resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
             if self.enabled:
@@ -1347,6 +1360,8 @@ class MediaCache:
                 extracted = []
                 with av.open(path) as container:
                     stream = container.streams.video[0]
+                    try: stream.thread_type = "AUTO"
+                    except Exception: pass
                     total_frames = stream.frames or 100
                     step = max(1, total_frames // num_extract)
                     target_indices = {min(i * step, total_frames - 1) for i in range(num_extract)}
@@ -1378,6 +1393,9 @@ class MediaCache:
         try:
             with av.open(path) as container:
                 stream = container.streams.video[0]
+                # Многопоточное декодирование FFmpeg (frame-threads): результат бит-в-бит тот же
+                try: stream.thread_type = "AUTO"
+                except Exception: pass
                 duration = container.duration
                 if (duration is None or duration <= 0) and stream.duration is not None and stream.time_base is not None:
                     duration = int(float(stream.duration * stream.time_base) * av.time_base)
@@ -1490,6 +1508,59 @@ class EmbeddingMatrixCache:
         return result
 
 media_cache = MediaCache()
+
+def _fmt_eta(sec):
+    """Секунды -> 'М:СС' или 'Ч:ММ:СС'."""
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+class _SpeedMeter:
+    """Замер скорости индексации: живая скорость + ETA в строке статуса,
+    периодические замеры в лог (раз в log_interval секунд) и финальная сводка.
+    Позволяет честно сравнивать настройки (батч, разрешение, кадры) по 'файл/с'."""
+    def __init__(self, total, label, unit="файл", log_interval=5.0):
+        self.total = max(0, int(total))
+        self.label = label
+        self.unit = unit
+        self.log_interval = log_interval
+        self.t0 = time.monotonic()
+        self.done = 0
+        self._last_log = self.t0
+
+    def tick(self, n=1):
+        self.done += n
+        now = time.monotonic()
+        if self.log_interval and now - self._last_log >= self.log_interval and self.done:
+            self._last_log = now
+            el = max(1e-6, now - self.t0)
+            rate = self.done / el
+            _r = f"{rate:.1f}" if rate < 100 else f"{rate:.0f}"
+            _eta = _fmt_eta((self.total - self.done) * el / self.done) if self.total > self.done else "—"
+            state.add_log(f"⚡ {self.label}: {self.done}/{self.total} ({_r} {self.unit}/с, осталось ~{_eta})")
+
+    def suffix(self):
+        """Хвост для строки статуса: ' | 23.4 файл/с | ~осталось 2:35'."""
+        try:
+            el = time.monotonic() - self.t0
+            if el <= 0 or self.done <= 0: return ""
+            rate = self.done / el
+            s = f" | {rate:.1f} {self.unit}/с" if rate < 100 else f" | {rate:.0f} {self.unit}/с"
+            if self.total > self.done:
+                s += f" | ~осталось {_fmt_eta((self.total - self.done) * el / self.done)}"
+            return s
+        except Exception:
+            return ""
+
+    def finish(self, cancelled=False):
+        el = time.monotonic() - self.t0
+        if self.done and el > 0.5:
+            rate = self.done / el
+            _r = f"{rate:.1f}" if rate < 100 else f"{rate:.0f}"
+            state.add_log(f"{'⏹' if cancelled else '✅'} {self.label}: готово {self.done} за {_fmt_eta(el)} (средняя {_r} {self.unit}/с)")
+
+
 
 # ==========================================
 # 2. ДВИЖОК ПОИСКА
@@ -1729,7 +1800,8 @@ class SearchEngine:
         model = self._get_embedding_model(emb_model_name)
         self.log(f"Кэширование поиска: обработка {len(paths_to_compute)} новых файлов...")
         processed_count, total = 0, len(paths_to_compute)
-        preload_chunk = max(64, batch_size * 4) 
+        _meter = _SpeedMeter(total, "Умный поиск (эмбеддинги)")
+        preload_chunk = max(64, batch_size * 4)
         
         # Конвейер: следующий чанк декодируется в фоновом потоке, пока модель кодирует текущий —
         # GPU не простаивает в ожидании диска/PIL/PyAV между чанками.
@@ -1750,7 +1822,8 @@ class SearchEngine:
                         except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
 
                         processed_count += len(c_paths)
-                        self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})...")
+                        _meter.tick(len(c_paths))
+                        self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})..." + _meter.suffix())
                         c_paths, c_docs, c_weight = [],[], 0
 
                     c_paths.append(path)
@@ -1768,7 +1841,10 @@ class SearchEngine:
                     except Exception as e: self.log(f"Ошибка батча эмбеддингов: {e}")
 
                     processed_count += len(c_paths)
-                    self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})...")
+                    _meter.tick(len(c_paths))
+                    self.progress(processed_count / total, f"Кэш эмбеддингов ({processed_count}/{total})..." + _meter.suffix())
+
+        _meter.finish(cancelled=self.cancel_flag)
 
     def _iter_decoded_buckets(self, paths_list, preload_chunk, phase='embedding'):
         """Конвейер декодирования: чанк N+1 готовится в фоновом потоке, пока основной поток
@@ -2144,8 +2220,9 @@ class AestheticEngine:
         batch_images, batch_paths = [],[]
         _total = max(1, len(images_to_process))
         _done = 0
+        _meter_img = _SpeedMeter(len(images_to_process), "Эстетика (фото)")
         _todo = iter(images_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 while len(_futures) < self.batch_size * 2 and state.is_processing:
@@ -2157,7 +2234,8 @@ class AestheticEngine:
                 img_path, _fut = _futures.popleft()
                 _refill()
                 _done += 1
-                state.status_text = f"Подготовка фото: {Path(img_path).name} ({_done}/{len(images_to_process)})"
+                _meter_img.tick()
+                state.status_text = f"Подготовка фото: {Path(img_path).name} ({_done}/{len(images_to_process)})" + _meter_img.suffix()
                 h = path_to_hash.get(img_path)
                 try:
                     image = _fut.result()
@@ -2185,13 +2263,16 @@ class AestheticEngine:
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_paths =[],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
+
         # --- ОБРАБОТКА ВИДЕО ---
         # Кадры видео тоже декодируются в фоновых потоках (окно = полбатча видео): GPU не ждёт PyAV.
         batch_images, batch_frame_counts, batch_paths = [], [],[]
         _vtotal = max(1, len(videos_to_process))
         _vdone = 0
+        _meter_vid = _SpeedMeter(len(videos_to_process), "Эстетика (видео)", unit="видео")
         _vtodo = iter(videos_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 while len(_futures) < max(4, self.batch_size // 2) and state.is_processing:
@@ -2203,7 +2284,8 @@ class AestheticEngine:
                 vid_path, _fut = _futures.popleft()
                 _refill()
                 _vdone += 1
-                state.status_text = f"Подготовка видео: {Path(vid_path).name} ({_vdone}/{len(videos_to_process)})"
+                _meter_vid.tick()
+                state.status_text = f"Подготовка видео: {Path(vid_path).name} ({_vdone}/{len(videos_to_process)})" + _meter_vid.suffix()
                 h = path_to_hash.get(vid_path)
                 try:
                     frames = _fut.result()
@@ -2242,6 +2324,8 @@ class AestheticEngine:
                         self.db_cache.save_aesthetic_scores_batch(cache_key_vid, aes_rows)
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_frame_counts, batch_paths = [], [],[]
+
+        _meter_vid.finish(cancelled=not state.is_processing)
 
         results.sort(key=lambda x: x[0], reverse=True)
         return results
@@ -2378,8 +2462,9 @@ class NsfwEngine:
         batch_images, batch_paths = [],[]
         _total = max(1, len(images_to_process))
         _done = 0
+        _meter_img = _SpeedMeter(len(images_to_process), "NSFW (фото)")
         _todo = iter(images_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 while len(_futures) < self.batch_size * 2 and state.is_processing:
@@ -2391,7 +2476,8 @@ class NsfwEngine:
                 img_path, _fut = _futures.popleft()
                 _refill()
                 _done += 1
-                state.status_text = f"NSFW Фото: {Path(img_path).name} ({_done}/{len(images_to_process)})"
+                _meter_img.tick()
+                state.status_text = f"NSFW Фото: {Path(img_path).name} ({_done}/{len(images_to_process)})" + _meter_img.suffix()
                 h = path_to_hash.get(img_path)
                 try:
                     image = _fut.result()
@@ -2426,13 +2512,16 @@ class NsfwEngine:
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_paths = [],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
+
         # --- ВИДЕО ---
         # Кадры видео декодируются в фоновых потоках (окно = полбатча видео).
         batch_images, batch_frame_counts, batch_paths = [], [],[]
         _vtotal = max(1, len(videos_to_process))
         _vdone = 0
+        _meter_vid = _SpeedMeter(len(videos_to_process), "NSFW (видео)", unit="видео")
         _vtodo = iter(videos_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 while len(_futures) < max(4, self.batch_size // 2) and state.is_processing:
@@ -2444,7 +2533,8 @@ class NsfwEngine:
                 vid_path, _fut = _futures.popleft()
                 _refill()
                 _vdone += 1
-                state.status_text = f"NSFW Видео: {Path(vid_path).name} ({_vdone}/{len(videos_to_process)})"
+                _meter_vid.tick()
+                state.status_text = f"NSFW Видео: {Path(vid_path).name} ({_vdone}/{len(videos_to_process)})" + _meter_vid.suffix()
                 h = path_to_hash.get(vid_path)
                 try:
                     frames = _fut.result()
@@ -2486,6 +2576,8 @@ class NsfwEngine:
                         self.db_cache.save_nsfw_scores_batch(cache_key, nsfw_rows)
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_frame_counts, batch_paths = [], [],[]
+
+        _meter_vid.finish(cancelled=not state.is_processing)
 
         results.sort(key=lambda x: x[0], reverse=True)
         return results
@@ -2608,7 +2700,7 @@ class FaceEngine:
             _total = max(1, len(images_to_process))
             _done = 0
             _todo = iter(images_to_process)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
                 _futures = deque()
                 def _refill():
                     while len(_futures) < self.batch_size * 2 and state.is_processing:
@@ -2662,8 +2754,9 @@ class FaceEngine:
         batch_db_data =[]
         _total = max(1, len(images_to_process))
         _done = 0
+        _meter = _SpeedMeter(len(images_to_process), "Лица (InsightFace)")
         _todo = iter(images_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 while len(_futures) < self.batch_size * 2 and state.is_processing:
@@ -2675,7 +2768,9 @@ class FaceEngine:
                 path, _fut = _futures.popleft()
                 _refill()
                 _done += 1
+                _meter.tick()
                 state.progress = _done / _total
+                state.status_text = f"Лица: {Path(path).name} ({_done}/{_total})" + _meter.suffix()
                 arr = None
                 try: arr = _fut.result()
                 except Exception: arr = None
@@ -2693,6 +2788,8 @@ class FaceEngine:
                 if len(batch_db_data) >= self.batch_size or (not _futures and batch_db_data):
                     self.db_cache.save_face_embeddings_batch(batch_db_data)
                     batch_db_data =[]
+
+        _meter.finish(cancelled=not state.is_processing)
 
 # --- ДВИЖОК ТЕГИРОВАНИЯ DANBOORU ---
 # --- ONNXRUNTIME: ЧЕСТНЫЙ ВЫБОР GPU-ПРОВАЙДЕРА ---
@@ -3163,8 +3260,9 @@ class TagEngine:
         batch_images, batch_paths = [],[]
         _total = max(1, len(images_to_process))
         _done_count = 0
+        _meter_img = _SpeedMeter(len(images_to_process), "Теги (фото)")
         _todo = iter(images_to_process)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
             def _refill():
                 # Держим в полёте не больше 2 батчей декодирований — RAM-безопасно
@@ -3177,7 +3275,8 @@ class TagEngine:
                 img_path, _fut = _futures.popleft()
                 _refill()
                 _done_count += 1
-                state.status_text = f"Теги фото: {Path(img_path).name} ({_done_count}/{len(images_to_process)})"
+                _meter_img.tick()
+                state.status_text = f"Теги фото: {Path(img_path).name} ({_done_count}/{len(images_to_process)})" + _meter_img.suffix()
                 try:
                     image = _fut.result()
                 except Exception:
@@ -3193,11 +3292,15 @@ class TagEngine:
                     process_batch(batch_images, batch_paths)
                     batch_images, batch_paths =[],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
+
         # --- ОБРАБОТКА ВИДЕО ---
+        _meter_vid = _SpeedMeter(len(videos_to_process), "Теги (видео)", unit="видео")
         batch_images, batch_frame_counts, batch_paths = [], [],[]
         for i, vid_path in enumerate(videos_to_process):
             if not state.is_processing: break
-            state.status_text = f"Теги видео: {Path(vid_path).name} ({i+1}/{len(videos_to_process)})"
+            _meter_vid.tick()
+            state.status_text = f"Теги видео: {Path(vid_path).name} ({i+1}/{len(videos_to_process)})" + _meter_vid.suffix()
             
             try:
                 frames = media_cache.get_video_frames(vid_path, self.target_size, self.video_frames)
@@ -3253,6 +3356,8 @@ class TagEngine:
                 
                 batch_images, batch_frame_counts, batch_paths = [], [],[]
 
+        _meter_vid.finish(cancelled=not state.is_processing)
+
 class DuplicatesEngine:
     def __init__(self, search_engine):
         self.se = search_engine
@@ -3264,6 +3369,8 @@ class DuplicatesEngine:
             frames =[]
             with av.open(path) as container:
                 stream = container.streams.video[0]
+                try: stream.thread_type = "AUTO"
+                except Exception: pass
                 total_frames = stream.frames
                 if not total_frames or total_frames <= 0:
                     total_frames = 100 # Фолбэк, если метаданные битые
@@ -3330,6 +3437,7 @@ class DuplicatesEngine:
             to_insert =[]
             last_update = time.time()
             _done_cnt = 0
+            _meter_phash = _SpeedMeter(len(missing_paths), "pHash (дубликаты)")
             
             def _phash_image(p):
                 # Только декодирование + phash (PIL/NumPy отпускают GIL) — безопасно гонять пулом
@@ -3355,8 +3463,10 @@ class DuplicatesEngine:
                         phash_dict[h] = hashes_str
                         to_insert.append((h, hashes_str))
                     _done_cnt += 1
+                    _meter_phash.tick()
                     if time.time() - last_update > 0.5:
                         state.progress = _done_cnt / max(1, len(missing_paths))
+                        state.status_text = f"pHash: {_done_cnt}/{len(missing_paths)}" + _meter_phash.suffix()
                         last_update = time.time()
                         time.sleep(0.001)
             
@@ -3374,14 +3484,17 @@ class DuplicatesEngine:
                         to_insert.append((h, hashes_str))
                 except Exception: pass
                 _done_cnt += 1
+                _meter_phash.tick()
                 if time.time() - last_update > 0.5:
                     state.progress = _done_cnt / max(1, len(missing_paths))
+                    state.status_text = f"pHash: {_done_cnt}/{len(missing_paths)}" + _meter_phash.suffix()
                     last_update = time.time()
                     time.sleep(0.001)
             
             if to_insert:
                 c.executemany("INSERT OR REPLACE INTO phash_cache (hash, phash) VALUES (?, ?)", to_insert)
                 self.db_cache.conn.commit()
+            _meter_phash.finish(cancelled=not state.is_processing)
         
         state.add_log("Кластеризация дубликатов (Кросс-медиа пулинг)...")
         
