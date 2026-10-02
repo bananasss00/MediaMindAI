@@ -183,14 +183,52 @@ def read_media(file_path: str):
     clean_path = urllib.parse.unquote(file_path)
     return FileResponse(clean_path)
 
+# ==========================================
+# МИНИАТЮРЫ ПО ХЕШУ КОНТЕНТА (ПЕРЕНОСУСТОЙЧИВЫЕ)
+# ==========================================
+# Миниатюра ключуется ХЕШЕМ СОДЕРЖИМОГО (c_<быстрый_хеш>.jpg), а не md5 пути:
+# одинаковые файлы в разных папках (копии/перемещённые) дают ОДНУ миниатюру —
+# повторная генерация (декодирование кадра видео) для дубликатов не выполняется.
+# Старые миниатюры (32-hex md5 пути) остаются на диске и удаляются кнопкой
+# "Удалить старые миниатюры (по-пути)" в настройках.
+_THUMB_PREFIX = 'c_'
+_thumb_path_hash_lru = OrderedDict()   # path -> content_hash (ограниченный LRU)
+_thumb_path_hash_lock = threading.Lock()
+_THUMB_PATH_HASH_CAP = 100000
+
+def _resolve_content_hash(clean_path):
+    """Хеш содержимого для имени миниатюры: LRU -> БД (files) -> быстрый хеш (~2 МБ чтения).
+    Для проиндексированных файлов это мгновенный SELECT, файл не открывается вовсе."""
+    with _thumb_path_hash_lock:
+        h = _thumb_path_hash_lru.get(clean_path)
+        if h is not None:
+            try: _thumb_path_hash_lru.move_to_end(clean_path)
+            except Exception: pass
+            return h
+    try:
+        h = search_engine.db_cache.get_hash_by_path(clean_path)
+    except Exception:
+        h = None
+    if not h:
+        h = get_fast_hash(clean_path)
+    with _thumb_path_hash_lock:
+        _thumb_path_hash_lru[clean_path] = h
+        while len(_thumb_path_hash_lru) > _THUMB_PATH_HASH_CAP:
+            _thumb_path_hash_lru.popitem(last=False)
+    return h
+
 @app.get('/thumb/{file_path:path}')
 def read_thumb(file_path: str):
     clean_path = urllib.parse.unquote(file_path)
-    path_hash = hashlib.md5(clean_path.encode('utf-8')).hexdigest()
-    thumb_path = os.path.join(THUMB_CACHE_DIR, f"{path_hash}.jpg")
+    content_hash = _resolve_content_hash(clean_path)
+    if content_hash:
+        thumb_path = os.path.join(THUMB_CACHE_DIR, f"{_THUMB_PREFIX}{content_hash}.jpg")
+    else:
+        # Крайний случай (не должно происходить): путь как идентификатор
+        thumb_path = os.path.join(THUMB_CACHE_DIR, f"{hashlib.md5(clean_path.encode('utf-8')).hexdigest()}.jpg")
 
     if os.path.exists(thumb_path):
-        # Имя миниатюры детерминировано (md5 пути) — кэшируем в браузере навсегда:
+        # Имя миниатюры детерминировано (хеш контента) — кэшируем в браузере навсегда:
         # повторные рендеры галерей не порождают сетевых запросов
         return FileResponse(thumb_path, headers={'Cache-Control': 'public, max-age=31536000, immutable'})
 
@@ -253,6 +291,9 @@ def get_fast_hash(file_path):
     except Exception:
         # Fallback если файл заблокирован
         return hashlib.md5(file_path.encode('utf-8')).hexdigest()
+
+# Расширения, для которых важны размеры WxH (текстовые файлы имеют w=h=0 легитимно)
+_MEDIA_EXTS = set(SUPPORTED_IMAGES) | set(SUPPORTED_VIDEOS)
 
 # ==========================================
 # СЕРИАЛИЗАЦИЯ ЭМБЕДДИНГОВ (СЫРЫЕ БАЙТЫ)
@@ -391,6 +432,12 @@ class DatabaseCache:
     def __init__(self, db_path='image_cache.db'):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        # verify_mtime: опциональная проверка "файл не перезаписали по тому же пути"
+        # (os.stat по известным путям; при изменении mtime/размера — перехеш).
+        # По умолчанию ВЫКЛ (максимальная скорость на HDD/сети), включается в настройках индексатора.
+        self.verify_mtime = False
+        self._notify = None              # хук для лога дедупликации (назначается из SearchEngine)
+        self.last_dedup_stats = {}       # статистика последнего get_or_create_hashes
         self._apply_pragmas()
 
         self._migrate_if_needed()
@@ -413,7 +460,7 @@ class DatabaseCache:
 
     def _init_tables(self):
         c = self.conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, PRIMARY KEY (hash, path))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, mtime REAL, PRIMARY KEY (hash, path))''')
         c.execute('''CREATE TABLE IF NOT EXISTS phash_cache (hash TEXT PRIMARY KEY, phash TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS emb_cache (model TEXT, hash TEXT, features BLOB, PRIMARY KEY (model, hash))''')
         c.execute('''CREATE TABLE IF NOT EXISTS rerank_cache_v2 (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))''')
@@ -433,6 +480,10 @@ class DatabaseCache:
         for t in ('sim_cache', 'rerank_cache_v2'):
             try: c.execute(f"ALTER TABLE {t} ADD COLUMN ts REAL")
             except sqlite3.OperationalError: pass
+        # mtime для опциональной проверки замены контента по тому же пути (verify_mtime).
+        # Для свежих баз колонка уже есть в CREATE — ALTER молча пропустится.
+        try: c.execute("ALTER TABLE files ADD COLUMN mtime REAL")
+        except sqlite3.OperationalError: pass
         self.conn.commit()
 
     def _migrate_if_needed(self):
@@ -505,24 +556,131 @@ class DatabaseCache:
         print("✅ База данных успешно обновлена до версии с HASH ключами!")
 
     def get_or_create_hashes(self, paths):
+        """Путь -> хеш контента, с созданием записей для новых файлов.
+        Дедупликация по хешу (файлы перемещают/копируют — хеш остаётся тем же):
+          ЭТАП 0: известные пути берутся из БД (0 обращений к файлу).
+                  При verify_mtime=True известные пути дешёво сверяются (os.stat):
+                  изменился mtime/размер -> перехеш (защита от замены контента по тому же пути).
+          ЭТАП 1: для новых путей считается ТОЛЬКО быстрый хеш (~2 МБ чтения, без открытия декодером).
+          ЭТАП 2: пакетный SELECT известных хешей: если содержимое уже встречалось,
+                  размеры переиспользуются из БД (0 открытий файла), а исчезнувший
+                  старый путь с тем же хешем считается ПЕРЕМЕЩЕНИЕМ (UPDATE пути в БД).
+          ЭТАП 3: PIL/PyAV-проба размеров ТОЛЬКО для действительно новых хешей
+                  (для видео это чтение заголовка контейнера — самая дорогая часть)."""
         c = self.conn.cursor()
         result = {}
         chunk_size = 900
+        verify = bool(getattr(self, 'verify_mtime', False))
+        rehash_paths = []
+        mtime_adopt = []   # (mtime, hash, path): старые записи без mtime — принимаем текущее состояние
+
+        # --- ЭТАП 0: известные пути из БД (+ опциональная mtime-валидация) ---
         for i in range(0, len(paths), chunk_size):
             chunk = paths[i:i+chunk_size]
             ph = ','.join(['?'] * len(chunk))
-            c.execute(f"SELECT path, hash FROM files WHERE path IN ({ph})", chunk)
+            c.execute(f"SELECT path, hash{', mtime' if verify else ''} FROM files WHERE path IN ({ph})", chunk)
             for row in c.fetchall():
-                result[row[0]] = row[1]
-                
-        # Новые файлы: хешируем и читаем размеры ПАРАЛЛЕЛЬНО (это чистый I/O, диску всё равно,
-        # а SSD/CPU при 8-16 потоках справляются в 5-10 раз быстрее)
-        missing = [p for p in paths if p not in result]
+                if not verify:
+                    result[row[0]] = row[1]
+                    continue
+                p, h, mt = row[0], row[1], row[2]
+                try: st = os.stat(p)
+                except OSError: st = None
+                if st is None:
+                    # Файл сейчас недоступен (сеть/блокировка) — не инвалидировать
+                    result[p] = h
+                elif mt is None:
+                    # Старая запись без mtime: считаем актуальной, запоминаем mtime на будущее
+                    mtime_adopt.append((st.st_mtime, h, p))
+                    result[p] = h
+                else:
+                    # Быстрый хеш выглядит как "<size>_<md5>_<md5>" — размер можно сверить даром
+                    size_part = h.split('_', 1)[0] if h.count('_') == 2 else None
+                    size_ok = (size_part is None) or (size_part.isdigit() and int(size_part) == st.st_size)
+                    if size_ok and abs(st.st_mtime - float(mt)) <= 1.0:
+                        result[p] = h
+                    else:
+                        rehash_paths.append(p)
+
+        if rehash_paths:
+            # Контент по известному пути изменился: старые записи пути стираются,
+            # путь проходит через общий конвейер как новый (с дедупликацией по новому хешу)
+            c.executemany("DELETE FROM files WHERE path=?", [(p,) for p in rehash_paths])
+
+        missing = [p for p in paths if p not in result]   # сюда уже входят и rehash-пути (они не попали в result)
+        self.last_dedup_stats = {'requested': len(paths), 'db_hits': len(paths) - len(missing),
+                                 'hashed': 0, 'dedup_hits': 0, 'probed': 0, 'moves': 0, 'rehashed': len(rehash_paths)}
+
         insert_data = []
         if missing:
-            def _probe(p):
+            max_workers = min(16, (os.cpu_count() or 4) * 2)
+
+            # --- ЭТАП 1: быстрый хеш новых путей ПАРАЛЛЕЛЬНО (чистый I/O, декодеры не открываются) ---
+            def _hash_only(p):
                 if not os.path.exists(p): return None
-                h = get_fast_hash(p)
+                try: mt = os.stat(p).st_mtime
+                except OSError: mt = None
+                return (p, get_fast_hash(p), mt)
+
+            hash_rows = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                for row in executor.map(_hash_only, missing):
+                    if row is None: continue
+                    result[row[0]] = row[1]
+                    hash_rows.append(row)
+            self.last_dedup_stats['hashed'] = len(hash_rows)
+
+            # --- ЭТАП 2: что уже известно об этих хешах (копии / перемещения)? ---
+            hash_to_rows = {}
+            uniq_hashes = list({r[1] for r in hash_rows})
+            for i in range(0, len(uniq_hashes), chunk_size):
+                chunk = uniq_hashes[i:i + chunk_size]
+                ph = ','.join(['?'] * len(chunk))
+                c.execute(f"SELECT hash, path, size_mb, width, height FROM files WHERE hash IN ({ph})", chunk)
+                for r in c.fetchall():
+                    hash_to_rows.setdefault(r[0], []).append((r[1], r[2], r[3], r[4]))
+
+            consumed_stale = set()   # старые пути, уже поглощённые детектом перемещений в этом вызове
+            to_probe = []            # (path, hash, mtime) — файлы, чьи размеры неизвестны
+            copy_rows = []           # дубликаты: строка создаётся с размерами из уже известной
+            for p, h, mt in hash_rows:
+                rows = hash_to_rows.get(h)
+                if not rows:
+                    to_probe.append((p, h, mt))
+                    continue
+
+                # Детект перемещения: старый путь с тем же хешем исчез с диска -> UPDATE пути
+                moved = False
+                for old_path, _s, _w, _hh in rows:
+                    if old_path in consumed_stale or old_path == p: continue
+                    if not os.path.exists(old_path):
+                        # Переносим и mtime нового файла (для будущих verify-проверок)
+                        if mt is not None:
+                            cur = c.execute("UPDATE files SET path=?, mtime=? WHERE hash=? AND path=?", (p, mt, h, old_path))
+                        else:
+                            cur = c.execute("UPDATE files SET path=? WHERE hash=? AND path=?", (p, h, old_path))
+                        if cur.rowcount and cur.rowcount > 0:
+                            consumed_stale.add(old_path)
+                            self.last_dedup_stats['moves'] += 1
+                            moved = True
+                            # Если у переехавшей записи нет размеров для медиа — дозаполним пробой
+                            if not (_w or _hh) and os.path.splitext(p)[1].lower() in _MEDIA_EXTS:
+                                to_probe.append((p, h, mt))
+                            break
+                if moved: continue
+
+                # Копия: содержимое уже обработано — переиспользуем размеры, файл НЕ открываем
+                best = next((r for r in rows if (r[2] or r[3])), rows[0])
+                size_mb, w, hh = best[1], best[2], best[3]
+                self.last_dedup_stats['dedup_hits'] += 1
+                if (w or hh) or (os.path.splitext(p)[1].lower() not in _MEDIA_EXTS):
+                    copy_rows.append((h, p, size_mb, w, hh, mt))
+                else:
+                    # У существующей записи нет размеров (старая миграция) — дозаполним
+                    to_probe.append((p, h, mt))
+
+            # --- ЭТАП 3: проба размеров ТОЛЬКО для новых хешей (PIL/PyAV) ---
+            def _probe_dims(p):
                 try:
                     size_mb = os.path.getsize(p) / (1024 * 1024)
                     w, h_dim = 0, 0
@@ -534,20 +692,40 @@ class DatabaseCache:
                         with av.open(p) as container:
                             stream = container.streams.video[0]
                             w, h_dim = stream.width, stream.height
+                    return (p, size_mb, w, h_dim)
                 except Exception:
-                    size_mb, w, h_dim = 0.0, 0, 0
-                return (h, p, size_mb, w, h_dim)
-            
-            max_workers = min(16, (os.cpu_count() or 4) * 2)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                for row in executor.map(_probe, missing):
-                    if row is None: continue
-                    result[row[1]] = row[0]
-                    insert_data.append(row)
-                    
+                    return (p, 0.0, 0, 0)
+
+            if to_probe:
+                self.last_dedup_stats['probed'] = len(to_probe)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    probed = executor.map(_probe_dims, [t[0] for t in to_probe])
+                    for (p, h, mt), (pp, size_mb, w, hh) in zip(to_probe, probed):
+                        insert_data.append((h, pp, size_mb, w, hh, mt))
+
+            if copy_rows:
+                insert_data.extend(copy_rows)
+
         if insert_data:
-            c.executemany("INSERT OR IGNORE INTO files (hash, path, size_mb, width, height) VALUES (?, ?, ?, ?, ?)", insert_data)
+            # Пробы: OR REPLACE (переместившаяся запись могла существовать без размеров);
+            # копии: для новых (hash,path) REPLACE ведёт себя как INSERT, при гонке — безопасно
+            c.executemany("INSERT OR REPLACE INTO files (hash, path, size_mb, width, height, mtime) VALUES (?, ?, ?, ?, ?, ?)", insert_data)
+        if mtime_adopt:
+            c.executemany("UPDATE files SET mtime=? WHERE hash=? AND path=?", mtime_adopt)
+        if insert_data or mtime_adopt or rehash_paths:
             self.conn.commit()
+
+        # --- Отчёт об экономии (в лог, только если есть что показать) ---
+        st = self.last_dedup_stats
+        if self._notify is not None and (st['dedup_hits'] or st['moves'] or st['rehashed']):
+            parts = [f"♻️ Дедупликация по хешу: файлов: {st['requested']}"]
+            if st['db_hits']: parts.append(f"известных по пути: {st['db_hits']}")
+            if st['dedup_hits']: parts.append(f"дубликатов контента (открытий файлов избежали): {st['dedup_hits']}")
+            if st['moves']: parts.append(f"перемещений (путь обновлён в БД): {st['moves']}")
+            if st['rehashed']: parts.append(f"изменившихся перехешировано: {st['rehashed']}")
+            try: self._notify(' | '.join(parts))
+            except Exception: pass
+
         return result
 
     def get_hash_by_path(self, path):
@@ -996,6 +1174,22 @@ class DatabaseCache:
             c.execute(f"DELETE FROM files WHERE path IN ({placeholders})", chunk)
         self.conn.commit()
 
+    def purge_orphan_content_caches(self):
+        """Удаляет признаки (эмбеддинги/оценки/теги/лица/phash) хешей, которых
+        больше нет в files: контент исчез со всех путей (удалён/перемещён с потерей
+        кэша путей). Вызывается после remove_paths из кнопки 'Мертвые души'.
+        Возвращает {таблица: удалено строк}."""
+        c = self.conn.cursor()
+        deleted = {}
+        for table in ('emb_cache', 'aes_cache', 'nsfw_cache', 'face_cache', 'tags_cache', 'phash_cache'):
+            try:
+                cur = c.execute(f"DELETE FROM {table} WHERE hash NOT IN (SELECT DISTINCT hash FROM files)")
+                deleted[table] = cur.rowcount or 0
+            except sqlite3.Error:
+                continue
+        self.conn.commit()
+        return {t: n for t, n in deleted.items() if n}
+
     def _prune_query_caches(self):
         """Ограничивает рост sim_cache/rerank_cache_v2: хранит только последние SEARCH_HISTORY_KEEP
         поисковых запросов. Каждая строка истории — это оценка на КАЖДЫЙ файл коллекции, поэтому
@@ -1122,7 +1316,7 @@ class DatabaseCache:
                 except sqlite3.Error: pass
 
             for ddl in (
-                'CREATE TABLE compact.files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, PRIMARY KEY (hash, path))',
+                'CREATE TABLE compact.files (hash TEXT, path TEXT, size_mb REAL, width INTEGER, height INTEGER, mtime REAL, PRIMARY KEY (hash, path))',
                 'CREATE TABLE compact.phash_cache (hash TEXT PRIMARY KEY, phash TEXT)',
                 'CREATE TABLE compact.emb_cache (model TEXT, hash TEXT, features BLOB, PRIMARY KEY (model, hash))',
                 'CREATE TABLE compact.rerank_cache_v2 (model TEXT, query TEXT, hash TEXT, score REAL, ts REAL, PRIMARY KEY (model, query, hash))',
@@ -1248,9 +1442,12 @@ class DatabaseCache:
 
 class FilesCache:
     FILE_NAME = 'dir_cache.json'
+    # Допуск при сравнении mtime папок, сек: покрывает FAT (2 с) и сетевые шары.
+    MTIME_TOLERANCE_SEC = 2.0
+
     def __init__(self):
         self._data = self._load_cache()
-    
+
     def _load_cache(self):
         if not os.path.isfile(self.FILE_NAME): return {}
         try:
@@ -1262,8 +1459,32 @@ class FilesCache:
             # Компактный JSON: без indent файл индекса в разы меньше и пишется быстрее
             json.dump(self._data, f, separators=(',', ':'))
 
+    def _normalize_entry(self, entry):
+        """Старый формат значения: список путей. Новый: {'files': [...], 'mtimes': {папка: mtime}}."""
+        if isinstance(entry, dict): return entry.get('files'), (entry.get('mtimes') or {})
+        return entry, {}
+
     def list_files(self, directory):
-        return self._data.get(directory, None)
+        """Список файлов из кэша или None (кэша нет / устарел). Валидация ДЕШЁВАЯ:
+        сравниваются только mtime папок (метаданные), файлы не открываются и не
+        хешируются. Перемещение/копирование файлов в папку меняет mtime этой папки
+        -> листинг мгновенно инвалидируется -> при следующем скане os.walk увидит
+        новые пути (без этого перемещённые внутрь файлы оставались бы невидимыми)."""
+        entry = self._data.get(directory, None)
+        if entry is None: return None
+        files, mtimes = self._normalize_entry(entry)
+        if files is None: return None
+        if mtimes:
+            for sub, mt in mtimes.items():
+                try:
+                    if abs(os.stat(sub).st_mtime - float(mt)) > self.MTIME_TOLERANCE_SEC:
+                        return None
+                except OSError:
+                    return None
+        return files
+
+    def store_files(self, directory, files_list, dir_mtimes=None):
+        self._data[directory] = {'files': files_list, 'mtimes': dict(dir_mtimes or {})}
 
 # Потоки декодирования в движках (PIL/PyAV отпускают GIL): 2 -> до 4 — GPU успевает больше.
 # RAM по-прежнему ограничена окном фьючерсов (batch*2), растёт только параллелизм распаковки.
@@ -1748,6 +1969,11 @@ class SearchEngine:
         self.progress = progress_callback
         self.files_cache = FilesCache()
         self.db_cache = DatabaseCache()
+        # Лог дедупликации: DBCache сообщает об экономии через общий лог приложения
+        self.db_cache._notify = self.log
+        # Опция "Проверять изменения файлов (mtime)" — переживает рестарт из config.json
+        try: self.db_cache.verify_mtime = bool(load_config().get('verify_mtime', False))
+        except Exception: pass
         self.emb_matrix = EmbeddingMatrixCache(self.db_cache)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if self.device == "cuda":
@@ -1922,13 +2148,17 @@ class SearchEngine:
             if files_list is None:
                 self.log(f"Индексация: {d_path}...")
                 files_list =[]
+                dir_mtimes = {}
                 for root, _, files in os.walk(d_path):
                     if self.cancel_flag: break
+                    # mtime каждой пройденной папки: потом по ним дешёво валидируется кэш листинга
+                    try: dir_mtimes[root] = os.stat(root).st_mtime
+                    except OSError: pass
                     for file in files:
                         if file.lower().endswith(all_supported):
                             files_list.append(os.path.join(root, file))
                 if not self.cancel_flag:
-                    self.files_cache._data[d_path] = files_list
+                    self.files_cache.store_files(d_path, files_list, dir_mtimes)
                     self.files_cache.save_cache()
             if files_list:
                 all_gathered.extend(files_list)
@@ -4387,14 +4617,20 @@ async def index_page():
                 def task():
                     paths = search_engine.db_cache.get_all_paths()
                     dead =[p for p in paths if not os.path.exists(p)]
+                    orphan_deleted = {}
                     if dead:
                         search_engine.db_cache.remove_paths(dead)
+                        # Каскад: признаки (эмбеддинги/оценки/теги/лица/phash) хешей,
+                        # которых больше нет ни на одном пути, тоже удаляются
+                        orphan_deleted = search_engine.db_cache.purge_orphan_content_caches()
                         search_engine.db_cache.conn.execute("VACUUM")
-                    return len(dead)
+                    return len(dead), sum(orphan_deleted.values())
                 try:
-                    dead_count = await run.io_bound(task)
+                    dead_count, orphan_count = await run.io_bound(task)
                     if dead_count > 0:
-                        ui.notify(f"Удалено {dead_count} мертвых записей из базы!", type="positive")
+                        msg = f"Удалено {dead_count} мертвых записей из базы!"
+                        if orphan_count: msg += f" Заодно вычищено {orphan_count} осиротевших записей признаков (эмбеддинги/оценки/теги)."
+                        ui.notify(msg, type="positive", multi_line=True)
                     else:
                         ui.notify("Мертвых записей не найдено, база в порядке.", type="positive")
                 except Exception as e:
@@ -4408,6 +4644,21 @@ async def index_page():
                         count += 1
                     except: pass
                 ui.notify(f"Удалено {count} миниатюр", type="positive")
+
+            def cleanup_legacy_thumbnails():
+                # Удаляет миниатюры СТАРОГО формата (ключ = md5 пути файла, 32-hex).
+                # Новые (префикс c_, ключ = хеш контента) сохраняются: копии и перемещённые
+                # файлы получают миниатюры мгновенно, без повторной генерации.
+                count = 0
+                try: entries = os.listdir(THUMB_CACHE_DIR)
+                except OSError: entries = []
+                for f in entries:
+                    if f.startswith(_THUMB_PREFIX): continue
+                    try:
+                        os.remove(os.path.join(THUMB_CACHE_DIR, f))
+                        count += 1
+                    except: pass
+                ui.notify(f"Удалено {count} старых миниатюр (по-пути). Миниатюры по хешу контента сохранены.", type="positive")
 
             def cleanup_file_index():
                 search_engine.files_cache._data.clear()
@@ -4445,8 +4696,10 @@ async def index_page():
                     ui.notify(f"Ошибка: {e}", type="negative")
                 
             with ui.column().classes('w-full gap-2 mt-4'):
-                ui.button('Удалить "Мертвые души" (Файлы, которых больше нет на диске)', on_click=cleanup_dead_links).props('outline color=orange').classes('w-full')
+                ui.button('Удалить "Мертвые души" (Файлы, которых больше нет на диске)', on_click=cleanup_dead_links).props('outline color=orange').classes('w-full').tooltip('Чистит пути из БД + каскадно удаляет ИИ-признаки контента, которого больше нет ни на одном пути')
                 ui.button('Сжать базу данных (VACUUM)', on_click=vacuum_database).props('outline color=blue').classes('w-full').tooltip('Уменьшает размер файла .db на диске после удаления данных')
+                with ui.row().classes('w-full gap-2'):
+                    ui.button('Удалить старые миниатюры (по-пути)', on_click=cleanup_legacy_thumbnails).props('outline color=gray').classes('flex-grow').tooltip('Миниатюры старого формата (ключ = путь файла). Новые миниатюры по хешу контента сохранятся: копии и перемещённые файлы получают их мгновенно')
                 with ui.row().classes('w-full gap-2'):
                     ui.button('Очистить миниатюры', on_click=cleanup_thumbnails).props('outline color=gray').classes('flex-grow')
                     ui.button('Сбросить индекс папок', on_click=cleanup_file_index).props('outline color=gray').classes('flex-grow')
@@ -4855,7 +5108,9 @@ async def index_page():
                 if not info or info[1] is None or info[2] is None:
                     size_mb, w, h = get_physical_info(p)
                     hash_val = search_engine.db_cache.get_hash_by_path(p) or get_fast_hash(p)
-                    c.execute("INSERT OR REPLACE INTO files (hash, path, size_mb, width, height) VALUES (?, ?, ?, ?, ?)", (hash_val, p, size_mb, w, h))
+                    try: _mt = os.path.getmtime(p)
+                    except OSError: _mt = None
+                    c.execute("INSERT OR REPLACE INTO files (hash, path, size_mb, width, height, mtime) VALUES (?, ?, ?, ?, ?, ?)", (hash_val, p, size_mb, w, h, _mt))
                     db_needs_commit = True
                 else:
                     size_mb, w, h = info
@@ -4916,7 +5171,9 @@ async def index_page():
                 if not info or info[1] is None or info[2] is None:
                     size_mb, w, h = get_physical_info(p)
                     hash_val = search_engine.db_cache.get_hash_by_path(p) or get_fast_hash(p)
-                    c.execute("INSERT OR REPLACE INTO files (hash, path, size_mb, width, height) VALUES (?, ?, ?, ?, ?)", (hash_val, p, size_mb, w, h))
+                    try: _mt = os.path.getmtime(p)
+                    except OSError: _mt = None
+                    c.execute("INSERT OR REPLACE INTO files (hash, path, size_mb, width, height, mtime) VALUES (?, ?, ?, ?, ?, ?)", (hash_val, p, size_mb, w, h, _mt))
                     db_needs_commit = True
                 else:
                     size_mb, w, h = info
@@ -6633,8 +6890,11 @@ async def index_page():
                     with ui.row().classes('w-full gap-4 px-4 pt-4'):
                         cache_batch_size = ui.number('Размер Батча', value=cfg.get('batch_size', 16), format='%.0f').classes('flex-1')
                         cache_video_frames = ui.number('Кадров видео', value=cfg.get('video_frames', 4), format='%.0f').classes('flex-1')
-                    with ui.row().classes('w-full gap-4 px-4 pb-4'):
+                    with ui.row().classes('w-full gap-4 px-4 pb-2'):
                         cache_max_dim = ui.number('Лимит разрешения (размер)', value=cfg.get('emb_size', 512), format='%.0f').classes('flex-1')
+                    with ui.row().classes('w-full px-4 pb-4 items-center gap-2'):
+                        chk_verify_mtime = ui.checkbox('Проверять изменения файлов (mtime+размер)', value=cfg.get('verify_mtime', False))
+                        ui.label('Защита от замены контента по тому же пути (файл перезаписали/перекодировали): известные пути сверяются по os.stat (дёшево, без чтения файлов), изменившиеся перехешируются. Выключите на HDD/сети для максимальной скорости.').classes('text-[10px] text-gray-500')
                 
                 with ui.expansion('Оптимизация памяти (ОЗУ)', icon='memory').classes('w-full bg-gray-800/50 rounded-lg border border-gray-700 mt-2'):
                     with ui.column().classes('w-full gap-2 px-4 py-4'):
@@ -6656,7 +6916,9 @@ async def index_page():
                         # Персист модели и тонких настроек: после рестарта селект модели не
                         # сбрасывается молча на базовую (сброс = другой ключ кэша = переиндексация).
                         'emb_model': emb_model_cache.value, 'emb_size': int(cache_max_dim.value),
-                        'video_frames': int(cache_video_frames.value), 'batch_size': int(cache_batch_size.value)
+                        'video_frames': int(cache_video_frames.value), 'batch_size': int(cache_batch_size.value),
+                        # Опция проверки замены контента (mtime+размер) — переживает рестарт
+                        'verify_mtime': chk_verify_mtime.value
                     })
                     if not cache_dir.value: return ui.notify("Укажите папку!", type='warning')
                     
@@ -6685,6 +6947,8 @@ async def index_page():
                             search_engine.emb_size = int(cache_max_dim.value)
                             search_engine.video_frames = int(cache_video_frames.value)
                             search_engine.quant_mode = cache_search_quant.value
+                            # Опция mtime-проверки применяется на лету (и уже сохранена в config.json)
+                            search_engine.db_cache.verify_mtime = chk_verify_mtime.value
                             
                             aesthetic_engine.batch_size = int(cache_batch_size.value)
                             aesthetic_engine.max_dim = int(cache_max_dim.value)
