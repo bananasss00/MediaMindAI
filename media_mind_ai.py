@@ -44,6 +44,7 @@ import asyncio
 import gc
 import time
 import json
+import math
 import shutil
 import hashlib
 import pickle
@@ -1625,8 +1626,8 @@ class MediaCache:
         new_h = max(patch_size, int(round((h * scale) / patch_size) * patch_size))
         return new_w, new_h
 
-    def get_image(self, path, max_dim, data=None):
-        cache_key = (path, max_dim)
+    def get_image(self, path, max_dim, data=None, max_cap=None):
+        cache_key = (path, max_dim, max_cap)
         if self.enabled:
             cached = self._cache_fetch(cache_key)
             if cached is not None:
@@ -1644,6 +1645,12 @@ class MediaCache:
             except Exception:
                 pass
             image = image.convert("RGB")
+            # Кап разрешения: PNG/WebP не умеют draft()-декод JPEG и распаковываются
+            # целиком — после декода ужимаем целочисленным reduce() до капа. Модели
+            # всё равно видят ~448px, а ресайз гигантских кадров дешевеет в разы.
+            if max_cap and int(max_cap) > 0 and max(image.width, image.height) > int(max_cap):
+                try: image = image.reduce(-(-max(image.width, image.height) // int(max_cap)))
+                except Exception: pass
             new_w, new_h = self._get_bucket_size(image.width, image.height, max_dim)
             resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
             if self.enabled:
@@ -1656,8 +1663,8 @@ class MediaCache:
         except Exception:
             return None
 
-    def get_video_frames(self, path, max_dim, video_frames):
-        cache_key = (path, max_dim, video_frames)
+    def get_video_frames(self, path, max_dim, video_frames, max_cap=None):
+        cache_key = (path, max_dim, video_frames, max_cap)
         if self.enabled:
             cached = self._cache_fetch(cache_key)
             if cached is not None:
@@ -1684,6 +1691,12 @@ class MediaCache:
                         
             if not extracted: return None
             while len(extracted) < num_extract: extracted.append(extracted[-1])
+            # Кап разрешения — как в get_image: 4K-кадр дешевле уменьшить reduce() перед ресайзом в bucket
+            if max_cap and int(max_cap) > 0 and max(extracted[0].width, extracted[0].height) > int(max_cap):
+                try:
+                    _rf = -(-max(extracted[0].width, extracted[0].height) // int(max_cap))
+                    extracted = [fr.reduce(_rf) for fr in extracted]
+                except Exception: pass
             new_w, new_h = self._get_bucket_size(extracted[0].width, extracted[0].height, max_dim)
             resized =[img.resize((new_w, new_h), Image.Resampling.BILINEAR) for img in extracted]
             if self.enabled:
@@ -2077,6 +2090,10 @@ class SearchEngine:
             return st
         except Exception as e:
             self.log(f"Нативная загрузка адаптера не удалась: {e}")
+            # Неудачная попытка могла оставить частично загруженные веса в VRAM:
+            # без очистки вторая попытка гарантированно ловит CUDA OOM (наблюдалось на 16 ГБ)
+            gc.collect()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
             self.log("Пробуем загрузить базу и подключить LoRA-адаптер вручную через peft...")
 
         # Способ 2: база + PEFT-обёртка с адаптером
@@ -2109,6 +2126,10 @@ class SearchEngine:
             return st
         except Exception as e2:
             self.log(f"ОШИБКА: не удалось подключить NSFW-адаптер {model_name}: {e2}")
+            # Частично загруженная база/адаптер остаются в VRAM и "съедают" гигабайты
+            # до перезапуска приложения — чистим немедленно.
+            gc.collect()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
             raise
 
     def _get_embedding_model(self, model_name):
@@ -3421,6 +3442,7 @@ class TagEngine:
         self.target_size = 448
         self.batch_size = 16
         self.video_frames = 4
+        self.max_cap = 2048  # кап разрешения для тегирования (0 = выкл): гигантские PNG/WebP жмутся reduce() до капа
         self.min_save_threshold = 0.1
 
     def load_model(self, model_repo):
@@ -3652,26 +3674,35 @@ class TagEngine:
             h = path_to_hash.get(p)
             if h and h not in _tags_cached: videos_to_process.append(p)
 
-        if images_to_process or videos_to_process: self.load_model(model_name)
+        if images_to_process or videos_to_process:
+            self.load_model(model_name)
+            state.add_log(f"⚙️ Теги: батч={self.batch_size}, кадры={self.video_frames}, кап={'выкл' if not self.max_cap else str(self.max_cap) + 'px'}, потоков декодера={_DEC_WORKERS}")
         else: return
 
         input_name = self.session.get_inputs()[0].name
         input_shape = self.session.get_inputs()[0].shape
         is_nchw = (input_shape[1] == 3)
 
-        def process_batch(imgs, paths):
+        # Препроцессинг (квадрат-паддинг + ресайз до входа модели + numpy) вынесен в
+        # воркер-потоки вместе с декодированием: главный поток только стекает готовые
+        # массивы и вызывает session.run. Раньше паддинг/ресайз/транспон выполнялись на
+        # главном потоке между прогонами GPU — из-за этого видеокарта простаивала.
+        def _prep_one(img):
+            if img is None: return None
             try:
-                img_arrs =[]
-                for img in imgs:
-                    max_dim = max(img.width, img.height)
-                    padded = Image.new('RGB', (max_dim, max_dim), (255, 255, 255))
-                    padded.paste(img, ((max_dim - img.width) // 2, (max_dim - img.height) // 2))
-                    padded = padded.resize((self.target_size, self.target_size), Image.Resampling.BICUBIC)
-                    arr = np.array(padded, dtype=np.float32)[:, :, ::-1]
-                    if is_nchw: arr = arr.transpose(2, 0, 1)
-                    img_arrs.append(arr)
-                    
-                probs_batch = self.session.run(None, {input_name: np.stack(img_arrs)})[0]
+                max_dim = max(img.width, img.height)
+                padded = Image.new('RGB', (max_dim, max_dim), (255, 255, 255))
+                padded.paste(img, ((max_dim - img.width) // 2, (max_dim - img.height) // 2))
+                padded = padded.resize((self.target_size, self.target_size), Image.Resampling.BICUBIC)
+                arr = np.array(padded, dtype=np.float32)[:, :, ::-1]
+                if is_nchw: arr = arr.transpose(2, 0, 1)
+                return np.ascontiguousarray(arr)
+            except Exception:
+                return None
+
+        def process_batch(arrs, paths):
+            try:
+                probs_batch = self.session.run(None, {input_name: np.stack(arrs)})[0]
                 probs_batch = np.array(probs_batch, dtype=np.float32)
                 if probs_batch.max() > 1.0 or probs_batch.min() < 0.0:
                     probs_batch = 1 / (1 + np.exp(-np.clip(probs_batch, -100, 100)))
@@ -3688,21 +3719,24 @@ class TagEngine:
                 state.add_log(f"⚠️ Ошибка инференса тегов: {e}")
                 self.db_cache.save_tags_batch([(cache_key, path_to_hash.get(p), {}) for p in paths if path_to_hash.get(p)])
 
-        # Обработка фото: декодирование изображений идёт в фоновых потоках (окно 2 батча),
-        # поэтому GPU не простаивает в ожидании диска/PIL между батчами.
-        batch_images, batch_paths = [],[]
+        # Обработка фото: декодирование + препроцессинг идут в фоновых потоках
+        # (окно 3 батча готовых массивов), GPU не простаивает между батчами.
+        batch_images, batch_paths = [],[]  # здесь готовые numpy-массивы (target_size x target_size)
         _total = max(1, len(images_to_process))
         _done_count = 0
         _meter_img = _SpeedMeter(len(images_to_process), "Теги (фото)")
         _todo = iter(images_to_process)
         with concurrent.futures.ThreadPoolExecutor(max_workers=_DEC_WORKERS) as _pool:
             _futures = deque()
+            def _decode_prep(p):
+                return _prep_one(media_cache.get_image(p, self.target_size, max_cap=self.max_cap))
             def _refill():
-                # Держим в полёте не больше 2 батчей декодирований — RAM-безопасно
-                while len(_futures) < self.batch_size * 2 and state.is_processing:
+                # Окно 3 батча: подготовленный массив 448x448x3 float32 = 2.4 МБ на кадр,
+                # окно = ~7 МБ * batch — RAM-безопасно, зато GPU получает батчи без пауз
+                while len(_futures) < self.batch_size * 3 and state.is_processing:
                     try: _p = next(_todo)
                     except StopIteration: return
-                    _futures.append((_p, _pool.submit(media_cache.get_image, _p, self.target_size)))
+                    _futures.append((_p, _pool.submit(_decode_prep, _p)))
             _refill()
             while _futures and state.is_processing:
                 img_path, _fut = _futures.popleft()
@@ -3711,11 +3745,11 @@ class TagEngine:
                 _meter_img.tick()
                 state.status_text = f"Теги фото: {Path(img_path).name} ({_done_count}/{len(images_to_process)})" + _meter_img.suffix()
                 try:
-                    image = _fut.result()
+                    arr = _fut.result()
                 except Exception:
-                    image = None
-                if image:
-                    batch_images.append(image)
+                    arr = None
+                if arr is not None:
+                    batch_images.append(arr)
                     batch_paths.append(img_path)
                 else:
                     if path_to_hash.get(img_path): self.db_cache.save_tags(cache_key, path_to_hash[img_path], {})
@@ -3728,15 +3762,31 @@ class TagEngine:
         _meter_img.finish(cancelled=not state.is_processing)
 
         # --- ОБРАБОТКА ВИДЕО ---
+        # Извлечение кадров вынесено в фоновый поток (окно 2 видео): пока GPU считает
+        # батч текущего файла, следующий уже декодируется. Раньше цикл был строго
+        # последовательным — GPU простаивал всё время декодирования кадров.
         _meter_vid = _SpeedMeter(len(videos_to_process), "Теги (видео)", unit="видео")
         batch_images, batch_frame_counts, batch_paths = [], [],[]
-        for i, vid_path in enumerate(videos_to_process):
-            if not state.is_processing: break
+        _vtodo = iter(videos_to_process)
+        _vpool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        _vfutures = deque()
+        def _vrefill():
+            while len(_vfutures) < 2 and state.is_processing:
+                try: _vp = next(_vtodo)
+                except StopIteration: return
+                _vfutures.append((_vp, _vpool.submit(media_cache.get_video_frames, _vp, self.target_size, self.video_frames, self.max_cap)))
+        _vrefill()
+        def _vid_stream():
+            while _vfutures and state.is_processing:
+                _vp, _vfut = _vfutures.popleft()
+                _vrefill()
+                yield _vp, _vfut
+        for i, (vid_path, _vfut) in enumerate(_vid_stream()):
             _meter_vid.tick()
             state.status_text = f"Теги видео: {Path(vid_path).name} ({i+1}/{len(videos_to_process)})" + _meter_vid.suffix()
             
             try:
-                frames = media_cache.get_video_frames(vid_path, self.target_size, self.video_frames)
+                frames = _vfut.result()
                 if frames:
                     batch_images.extend(frames)
                     batch_paths.append(vid_path)
@@ -3750,7 +3800,7 @@ class TagEngine:
                 h_val = path_to_hash.get(vid_path)
                 if h_val: self.db_cache.save_tags(cache_key, h_val, {})
 
-            if len(batch_images) >= self.batch_size or (i == len(videos_to_process) - 1 and batch_images):
+            if len(batch_images) >= self.batch_size or (not _vfutures and batch_images):
                 state.progress = (i + 1) / max(1, len(videos_to_process))
                 
                 try:
@@ -3759,12 +3809,9 @@ class TagEngine:
                         chunk = batch_images[k:k+self.batch_size]
                         img_arrs =[]
                         for img in chunk:
-                            max_dim = max(img.width, img.height)
-                            padded = Image.new('RGB', (max_dim, max_dim), (255, 255, 255))
-                            padded.paste(img, ((max_dim - img.width) // 2, (max_dim - img.height) // 2))
-                            padded = padded.resize((self.target_size, self.target_size), Image.Resampling.BICUBIC)
-                            arr = np.array(padded, dtype=np.float32)[:, :, ::-1]
-                            if is_nchw: arr = arr.transpose(2, 0, 1)
+                            arr = _prep_one(img)
+                            if arr is None:
+                                arr = np.zeros((3, self.target_size, self.target_size) if is_nchw else (self.target_size, self.target_size, 3), dtype=np.float32)
                             img_arrs.append(arr)
                         batch_inputs = np.stack(img_arrs)
                             
@@ -3790,6 +3837,7 @@ class TagEngine:
                 batch_images, batch_frame_counts, batch_paths = [], [],[]
 
         _meter_vid.finish(cancelled=not state.is_processing)
+        _vpool.shutdown(wait=False)
 
 class DuplicatesEngine:
     def __init__(self, search_engine):
@@ -4227,22 +4275,62 @@ class ClusteringEngine:
             for row in c.fetchall():
                 if row[1]: tags_dict_global[row[0]] = json.loads(row[1])
 
+        # --- Информативные имена кластеров (TF-IDF вместо сырых частот) ---
+        # Топ-3 по сумме вероятностей давал одинаковые имена всем кластерам: "1girl",
+        # "rating:sensitive", "highres" есть почти в каждой аниме-подборке. Ранжируем
+        # теги по distinctiveness = (доля файлов кластера с тегом) * IDF — тег должен
+        # ОТЛИЧАТЬ этот кластер от остальных. Мета-теги (рейтинги, качество) исключены.
+        _doc_freq = defaultdict(int)
+        _total_tagged = 0
+        for _td in tags_dict_global.values():
+            _total_tagged += 1
+            for t in _td:
+                _doc_freq[t] += 1
+
+        def _is_meta_tag(t):
+            return str(t).lower().startswith(('rating:', 'score:', 'meta:', 'highres', 'absurdres',
+                                              'masterpiece', 'very aesthetic', 'best quality', 'low quality',
+                                              'worst quality', 'quality', 'commentary request', 'commentary',
+                                              'monochrome', 'greyscale', 'bad id', 'bad twitter', 'legacy'))
+
         results =[]
         for lbl, paths in clusters.items():
             if lbl == -1:
                 name = "Outliers_Noise"
             else:
-                tag_counts = defaultdict(float)
+                _n_tagged = 0
+                tag_counts = defaultdict(int)
                 for p in paths:
                     h = path_to_hash.get(p)
                     if h in tags_dict_global:
+                        _n_tagged += 1
                         for t, prob in tags_dict_global[h].items():
-                            tag_counts[t] += prob
-                
-                sorted_tags = sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)
-                top_tags = [t[0].replace(' ', '_').replace(':', '') for t in sorted_tags[:3]]
+                            if prob >= 0.35:
+                                tag_counts[t] += 1
+
+                top_tags =[]
+                if _n_tagged > 0:
+                    # Кандидаты: тег должен присутствовать минимум у трети файлов кластера
+                    _min_cnt = max(2, int(_n_tagged * 0.34))
+                    scored =[]
+                    for t, cnt in tag_counts.items():
+                        if cnt < _min_cnt or _is_meta_tag(t): continue
+                        _idf = math.log(1.0 + (_total_tagged / max(1, _doc_freq.get(t, 0))))
+                        scored.append((_idf * (cnt / _n_tagged), cnt, t))
+                    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    top_tags = [t.replace(' ', '_').replace(':', '') for _, _, t in scored[:3]]
+                    # Фолбэк: различающих тегов не нашлось — частые не-мета теги без IDF
+                    if not top_tags:
+                        _fb = sorted(((c, t) for t, c in tag_counts.items() if not _is_meta_tag(t)), reverse=True)
+                        top_tags = [t.replace(' ', '_').replace(':', '') for _, t in _fb[:3]]
                 name = f"Cluster_{lbl:03d}" + ("_" + "_".join(top_tags) if top_tags else "")
-                
+                # Имя уходит в имя папки — ограничиваем длину
+                if len(name) > 90:
+                    _parts = name.split('_')
+                    while len(name) > 90 and len(_parts) > 4:
+                        _parts.pop()
+                        name = "_".join(_parts)
+
             results.append({"name": name, "paths": paths})
 
         results.sort(key=lambda x: len(x["paths"]), reverse=True)
@@ -6580,13 +6668,18 @@ async def index_page():
                         chk_vid_tags = ui.checkbox('Видео', value=cfg.get('chk_vid_tags', False))
                     
                     tags_model_sel = ui.select([
+                        'Camais03/camie-tagger-v2',
+                        'SmilingWolf/wd-vit-tagger-v3',
+                        'SmilingWolf/wd-vit-large-tagger-v3',
+                        'SmilingWolf/wd-eva02-large-tagger-v3',
                         'SmilingWolf/wd-swinv2-tagger-v3',
                         'SmilingWolf/wd-convnext-tagger-v3',
-                        'SmilingWolf/wd-eva02-large-tagger-v3',
-                        'SmilingWolf/wd-vit-tagger-v3',
-                        'Camais03/camie-tagger-v2',
                         'fancyfeast/joytag'
-                    ], value=cfg.get('tags_model', 'SmilingWolf/wd-swinv2-tagger-v3'), label='Модель').classes('w-full text-xs')
+                    ], value=cfg.get('tags_model', 'Camais03/camie-tagger-v2'), label='Модель').classes('w-full text-xs').tooltip(
+                        'camie-v2: максимум качества — 70 527 тегов (персонажи/серии/игры), micro F1 67.3%; ~2× медленнее WD (789 МБ). | '
+                        'wd-vit-v3: САМЫЙ БЫСТРЫЙ (379 МБ, F1 0.440). | wd-swinv2/convnext-v3: тот же уровень скорости. | '
+                        'wd-vit-large-v3: качество почти EVA02 (F1 0.467), дешевле по VRAM. | wd-eva02-large-v3: лучший из WD (F1 0.477), САМЫЙ МЕДЛЕННЫЙ (1.26 ГБ). | '
+                        'joytag: своя линейка тегов (366 МБ). Кэш тегов у каждой модели отдельный — переключаться можно свободно.')
                     
                     # Кнопка подгрузки тегов из БД
                     async def load_available_tags():
@@ -6692,14 +6785,16 @@ async def index_page():
 
                     with ui.expansion('Тонкие настройки', icon='tune').classes('w-full bg-gray-800/50 rounded-lg border border-gray-700 mt-2'):
                         with ui.row().classes('w-full gap-2 px-2 pt-2'):
-                            tags_batch_size = ui.number('Батч', value=cfg.get('tags_batch_size', 8), format='%.0f').classes('w-[45%]')
-                            tags_video_frames = ui.number('Кадры', value=cfg.get('tags_video_frames', 4), format='%.0f').classes('w-[45%]')
+                            tags_batch_size = ui.number('Батч', value=cfg.get('tags_batch_size', 8), format='%.0f').classes('w-[30%]').tooltip('Сколько картинок за один прогон GPU. Если GPU недогружен — узкое место в декоде/подготовке, а не в батче')
+                            tags_video_frames = ui.number('Кадры', value=cfg.get('tags_video_frames', 4), format='%.0f').classes('w-[30%]').tooltip('Сколько кадров брать из каждого видео')
+                            tags_max_cap = ui.number('Кап разрешения, px (0 = выкл)', value=cfg.get('tags_max_cap', 2048), format='%.0f').classes('w-[34%]').tooltip('Если сторона картинки больше капа — после декода она ужимается целочисленно (быстро). PNG/WebP декодируются целиком и на гигантских файлах тормозят; JPEG и так декодируется уменьшенным. На теги почти не влияет — модели всё равно видят 448px')
+                        ui.label('Кап разрешения ускоряет тегирование огромных картинок (декод PNG всё равно полный, но ресайз дешевеет; JPEG распаковывается уменьшенным автоматически).').classes('text-[10px] text-gray-500 px-2 pb-2')
 
                 async def index_tags_action():
                     save_config({
                         'tags_dir': tags_dir.value, 'chk_img_tags': chk_img_tags.value, 'chk_vid_tags': chk_vid_tags.value,
-                        'tags_model': tags_model_sel.value, 'tags_batch_size': tags_batch_size.value, 
-                        'tags_video_frames': tags_video_frames.value
+                        'tags_model': tags_model_sel.value, 'tags_batch_size': tags_batch_size.value,
+                        'tags_video_frames': tags_video_frames.value, 'tags_max_cap': tags_max_cap.value
                     })
                     if not tags_dir.value: return ui.notify("Укажите папку!", type='warning')
                     
@@ -6722,6 +6817,7 @@ async def index_page():
                             state.add_log(f"Индексация тегов для папки: '{tags_dir.value}'")
                             tag_engine.batch_size = int(tags_batch_size.value)
                             tag_engine.video_frames = int(tags_video_frames.value)
+                            tag_engine.max_cap = max(0, int(tags_max_cap.value or 0))
                             tag_engine.evaluate_media(tags_dir.value, tags_model_sel.value, tuple(exts))
                             state.add_log("✅ Индексация тегов завершена!")
                         except Exception as e: state.add_log(f"❌ Ошибка: {e}")
@@ -6879,10 +6975,13 @@ async def index_page():
                 chk_cache_tags = ui.checkbox('Тегирование (Danbooru)', value=cfg.get('chk_cache_tags', True)).classes('text-md font-bold text-pink-300')
                 with ui.row().classes('w-full pl-6 pr-6 items-center gap-2').bind_visibility_from(chk_cache_tags, 'value'):
                     tags_model_cache = ui.select([
-                        'SmilingWolf/wd-swinv2-tagger-v3', 'SmilingWolf/wd-convnext-tagger-v3', 
-                        'SmilingWolf/wd-eva02-large-tagger-v3', 'SmilingWolf/wd-vit-tagger-v3', 
-                        'Camais03/camie-tagger-v2', 'fancyfeast/joytag'
-                    ], value=cfg.get('tags_model', 'SmilingWolf/wd-swinv2-tagger-v3')).classes('flex-1')
+                        'Camais03/camie-tagger-v2', 'SmilingWolf/wd-vit-tagger-v3',
+                        'SmilingWolf/wd-vit-large-tagger-v3', 'SmilingWolf/wd-eva02-large-tagger-v3',
+                        'SmilingWolf/wd-swinv2-tagger-v3', 'SmilingWolf/wd-convnext-tagger-v3', 'fancyfeast/joytag'
+                    ], value=cfg.get('tags_model', 'Camais03/camie-tagger-v2')).classes('flex-1').tooltip(
+                        'camie-v2: максимум качества — 70.5к тегов (персонажи/серии/игры), ~2× медленнее WD (789 МБ). | '
+                        'wd-vit-v3: САМЫЙ БЫСТРЫЙ (379 МБ, F1 0.440). | wd-vit-large-v3: почти EVA02 (F1 0.467). | '
+                        'wd-eva02-large-v3: лучший из WD (F1 0.477), САМЫЙ МЕДЛЕННЫЙ (1.26 ГБ). | joytag: свои теги (366 МБ). Кэш тегов у каждой модели свой.')
 
                 chk_cache_face = ui.checkbox('Поиск по лицу (InsightFace)', value=cfg.get('chk_cache_face', False)).classes('text-md font-bold text-teal-300')
 
@@ -6962,6 +7061,7 @@ async def index_page():
                             
                             tag_engine.batch_size = max(1, int(cache_batch_size.value) // 2) # Теггеры едят больше VRAM, чуть урежем
                             tag_engine.video_frames = int(cache_video_frames.value)
+                            tag_engine.max_cap = max(0, int(cfg.get('tags_max_cap', 2048) or 0))
 
                             face_engine.batch_size = int(cache_batch_size.value)
 
@@ -7310,6 +7410,14 @@ async def index_page():
                     def bg_task():
                         try:
                             state.add_log(f"Начат процесс AI сортировки...")
+                            # Освобождаем VRAM от моделей других движков: после тегирования
+                            # ONNX-модель теггера держит гигабайты, и загрузке эмбеддера
+                            # (Qwen3-VL-2B + LoRA) не хватает памяти — падает с CUDA OOM.
+                            tag_engine.unload()
+                            aesthetic_engine.unload()
+                            nsfw_engine.unload()
+                            face_engine.unload()
+                            search_engine._unload_rerank_model()
                             res = cluster_engine.build_clusters(
                                 cluster_dir.value, tuple(exts), cluster_algo.value,
                                 int(cluster_k.value), float(cluster_eps.value),
