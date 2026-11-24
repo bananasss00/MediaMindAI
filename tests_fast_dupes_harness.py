@@ -149,6 +149,17 @@ async def main():
         await user.open('/')
         client = user.client
         client._connected.set()
+        # Fire-and-forget client.run_javascript() enqueues WITHOUT a
+        # request_id; User's simulated_emit crashes with KeyError on those
+        # when a JS rule matches. Shield the simulation from that quirk.
+        _simulated_emit = client.outbox._emit
+
+        async def _safe_emit(message):
+            try:
+                await _simulated_emit(message)
+            except KeyError:
+                pass  # fire-and-forget run_javascript has no request_id
+        client.outbox._emit = _safe_emit
         await drain(0.5)
         check('page: client connected + page_client captured',
               client is not None and mm.state.page_client is client)
@@ -472,6 +483,151 @@ async def main():
             check('cluster page2: selection hits group 3 (page-relative gid)',
                   all(mm.state.sel_cluster.get(p) is True for p in grp3)
                   and not any(mm.state.sel_cluster.get(p) for p in grp0))
+
+        # ---- 9.5) GROUP ACTIONS: copy / move / delete (THE regression) ------
+        # These buttons spawn execute_dupes_action / execute_cluster_action
+        # through _spawn. On NiceGUI 3.15/3.16 background_tasks.create() has
+        # no context= parameter, so the task started with an EMPTY slot stack
+        # and the first ui.notify died with 'The current slot cannot be
+        # determined...' -> the whole action aborted BEFORE touching a single
+        # file (this is the user-reported 'копировать/переместить/удалить по
+        # группам не работает'). delete_items additionally called
+        # cli.notify(...) which does not exist on nicegui.Client at all.
+        # After the fix _spawn runs the coroutine inside the client slot
+        # context and every notify goes through safe_notify, so the actions
+        # must COMPLETE (files really copied/moved) AND deliver notifications
+        # to the browser (captured in user.notify.messages).
+        import re as _re
+        import shutil as _sh  # noqa: F401 (kept for future move assertions)
+        import tempfile as _tmpfile
+        from PIL import Image as _PILImage
+
+        def find_btn(user, text):
+            # ui.button label lives in _props['label'] (q-btn label prop);
+            # ._text is None for toolbar buttons rendered inside refreshables.
+            for eid, el in sorted(user.client.elements.items()):
+                if getattr(el, 'tag', None) == 'q-btn' and text in (
+                        str(el._props.get('label', '')), str(getattr(el, '_text', '') or '')):
+                    return el
+            return None
+
+        # answer awaits of ui.run_javascript (move-flow card removal) so they
+        # resolve instead of timing out; inserted last, specific rules win.
+        catch_all_js = _re.compile(r'.*')
+        user.javascript_rules[catch_all_js] = lambda m: None
+
+        _orig_pick = mm.pick_folder_native
+        src_dir = _tmpfile.mkdtemp(prefix='mm_act_src_')
+        dest_dir = _tmpfile.mkdtemp(prefix='mm_act_dst_')
+
+        def make_real_file(folder, name):
+            p = os.path.join(folder, name)
+            _PILImage.new('RGB', (4, 4), (200, 30, 30)).save(p, format='JPEG')
+            return p
+
+        mm.state.current_tab = 'Dupes'
+        mm.state.fast_group_cards = True
+        mm.state.dupes_page = 1
+        mm.state.groups_per_page = 3
+        mm.state.show_phys_filters_dupes = False
+        dupes_paths = [make_real_file(src_dir, f'd{j}.jpg') for j in range(3)]
+        mm.state.dupes_results = [{'name': 'ActionGroup', 'paths': list(dupes_paths)}]
+        mm.state.sel_dupes = {p: False for g in mm.state.dupes_results for p in g['paths']}
+        await refresh()
+
+        btn_copy = find_btn(user, 'Копировать по группам ✔')
+        check('actions: dupes copy button present', btn_copy is not None)
+        if btn_copy:
+            for p in dupes_paths:
+                mm.state.sel_dupes[p] = True
+            mm.pick_folder_native = lambda: dest_dir  # native dialog stub
+            n_before = len(user.notify.messages)
+            click_button(user, btn_copy)
+            await drain(1.5)
+            new_msgs = user.notify.messages[n_before:]
+            check('actions: dupes copy notified start', any('Начато copy' in m for m in new_msgs),
+                  f'msgs={new_msgs}')
+            check('actions: dupes copy notified success', any('Успешно copy' in m for m in new_msgs),
+                  f'msgs={new_msgs}')
+            check('actions: dupes copy physically copied',
+                  all(os.path.isfile(os.path.join(dest_dir, 'ActionGroup', os.path.basename(p)))
+                      for p in dupes_paths))
+
+        btn_move = find_btn(user, 'Переместить по группам ✔')
+        check('actions: dupes move button present', btn_move is not None)
+        if btn_move:
+            for p in dupes_paths:  # copies still exist at the sources
+                mm.state.sel_dupes[p] = True
+            mm.pick_folder_native = lambda: dest_dir
+            n_before = len(user.notify.messages)
+            click_button(user, btn_move)
+            await drain(2.0)
+            new_msgs = user.notify.messages[n_before:]
+            check('actions: dupes move notified success', any('Успешно move' in m for m in new_msgs),
+                  f'msgs={new_msgs}')
+            check('actions: dupes move removed sources',
+                  not any(os.path.exists(p) for p in dupes_paths))
+            check('actions: dupes move pruned state.dupes_results',
+                  all(p not in [i for g in mm.state.dupes_results for i in g['paths']]
+                      for p in dupes_paths))
+            check('actions: dupes move pruned selection map',
+                  all(p not in mm.state.sel_dupes for p in dupes_paths))
+
+        # ctx-menu delete (the exact path that crashed on cli.notify before)
+        p_del = make_real_file(src_dir, 'del.jpg')
+        mm.state.dupes_results = [{'name': 'DelGroup', 'paths': [p_del]}]
+        mm.state.sel_dupes = {p_del: False}
+        await refresh()
+        n_before = len(user.notify.messages)
+        emit_like_browser(user, 'dupeCtxAction', {'action': 'delete', 'path': p_del, 'tab': 'dupes'})
+        await drain(1.2)
+        new_msgs = user.notify.messages[n_before:]
+        check('actions: ctx delete notified (was cli.notify crash)',
+              any('Отправлено в корзину' in m for m in new_msgs), f'msgs={new_msgs}')
+        check('actions: ctx delete pruned selection map', p_del not in mm.state.sel_dupes)
+
+        # cluster twin (execute_cluster_action via the same _spawn fix)
+        c_src = _tmpfile.mkdtemp(prefix='mm_act_csrc_')
+        c_dst = _tmpfile.mkdtemp(prefix='mm_act_cdst_')
+        clu_paths = [make_real_file(c_src, f'c{j}.jpg') for j in range(2)]
+        mm.state.current_tab = 'Cluster'
+        mm.state.cluster_page = 1
+        mm.state.groups_per_page = 3
+        mm.state.show_phys_filters_cluster = False
+        mm.state.cluster_results = [{'name': 'ActCluster', 'paths': list(clu_paths)}]
+        mm.state.sel_cluster = {p: False for g in mm.state.cluster_results for p in g['paths']}
+        with user:
+            await asyncio.wait_for(cgal.refresh(), timeout=10)
+        await drain(0.3)
+        btn_ccopy = find_btn(user, 'Копировать по папкам ✔')
+        check('actions: cluster copy button present', btn_ccopy is not None)
+        if btn_ccopy:
+            for p in clu_paths:
+                mm.state.sel_cluster[p] = True
+            mm.pick_folder_native = lambda: c_dst
+            n_before = len(user.notify.messages)
+            click_button(user, btn_ccopy)
+            await drain(1.5)
+            new_msgs = user.notify.messages[n_before:]
+            check('actions: cluster copy notified start', any('Начато copy' in m for m in new_msgs),
+                  f'msgs={new_msgs}')
+            check('actions: cluster copy notified success', any('Успешно copy' in m for m in new_msgs),
+                  f'msgs={new_msgs}')
+            check('actions: cluster copy physically copied',
+                  all(os.path.isfile(os.path.join(c_dst, 'ActCluster', os.path.basename(p)))
+                      for p in clu_paths))
+
+        # restore everything section 10 relies on
+        mm.pick_folder_native = _orig_pick
+        del user.javascript_rules[catch_all_js]
+        set_results([40, 40, 40, 40, 40, 40, 40, 40, 40])
+        await refresh()
+        mm.state.cluster_results = [{'name': f'C{gi}', 'paths': [
+            f'S:/clus2/c{gi}/p{gi}_{j:03d}.jpg' for j in range(30)]} for gi in range(9)]
+        mm.state.sel_cluster = {p: False for g in mm.state.cluster_results for p in g['paths']}
+        with user:
+            await asyncio.wait_for(cgal.refresh(), timeout=10)
+        await drain(0.3)
 
         # ---- 10) old (fallback) renderer still works on both tabs ----------
         mm.state.current_tab = 'Dupes'

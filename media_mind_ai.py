@@ -114,6 +114,7 @@ from huggingface_hub import snapshot_download
 from sentence_transformers import SentenceTransformer, CrossEncoder, util
 from transformers import AutoImageProcessor, AutoModelForImageClassification, SiglipForImageClassification
 from nicegui import app, ui, run, context, background_tasks
+from nicegui.awaitable_response import AwaitableResponse
 from fastapi.responses import FileResponse, Response
 
 # Локальная модель
@@ -4440,6 +4441,32 @@ class AppState:
 state = AppState()
 
 
+def safe_notify(cli, message: str, type: str = 'info', **kwargs) -> None:
+    """Уведомление, безопасное из ЛЮБОГО контекста (NiceGUI 3.15/3.16).
+
+    Два вида крэша групповых действий 'Копировать/Переместить/Удалить':
+      1) cli.notify(...): у nicegui.Client НЕТ метода notify -> AttributeError;
+      2) ui.notify(...) в задаче, созданной background_tasks.create() без
+         контекста (параметр context= появился только в 3.18): слот-стек пуст ->
+         'The current slot cannot be determined...' и операция обрывается ДО
+         файловых операций.
+    Если передан Client — временно входим в его слот-контекст (`with cli:`,
+    тот же приём, что в headless-harness). Если передан сам модуль ui или
+    контекст недоступен/клиент отключён — уведомление просто пропускается:
+    сбой уведомления никогда не должен прерывать саму операцию.
+    """
+    try:
+        if cli is None or cli is ui:
+            ui.notify(message, type=type, **kwargs)  # контекст уже есть (обработчик события)
+            return
+        if getattr(cli, 'is_deleted', False) or not getattr(cli, 'has_socket_connection', False):
+            return  # клиент отключился — показывать некому
+        with cli:
+            ui.notify(message, type=type, **kwargs)
+    except Exception:
+        pass
+
+
 def _spawn(coro):
     """Schedule a coroutine or an already-created asyncio.Task.
 
@@ -4447,15 +4474,51 @@ def _spawn(coro):
     async_fn())` builds a tuple and discards the coroutine created for
     async_fn -> 'coroutine was never awaited' and the action never runs
     (this is why the dupes page arrows did nothing). Schedule it instead.
+
+    Контекст слота: в NiceGUI 3.15/3.16 background_tasks.create() не умеет
+    `context=` (появился в 3.18), поэтому порождённая задача стартовала с
+    ПУСТЫМ слот-стеком — первый же ui.notify / await ui.run_javascript внутри
+    падал с 'The current slot cannot be determined...' и молча убивал всё
+    действие (групповые Копировать/Переместить/Удалить). Мы захватываем
+    клиента в момент спавна — _spawn вызывается из обработчика события, где
+    слот-стек ещё жив — и исполняем корутину внутри `with client:`, как это
+    делает headless-harness. Для задач, где клиента определить нельзя,
+    поведение прежнее (голый create).
     """
     if isinstance(coro, asyncio.Task):  # e.g. asyncio.create_task(...) in lambdas
         return coro
+    if isinstance(coro, AwaitableResponse):
+        # ui.run_javascript()/element.run_method() возвращают AwaitableResponse,
+        # который УЖЕ при создании планирует собственный fire_and_forget-таск.
+        # Заворачивать его в нашу отложенную задачу нельзя: внутренний _fire()
+        # успевает отработать раньше await -> RuntimeError 'AwaitableResponse
+        # must be awaited immediately after creation or not at all'. Оставляем
+        # как есть — await/самозапуск отработает штатно.
+        return background_tasks.create(coro)
+    cli = None
+    try:
+        cli = context.client  # жив, пока caller — обработчик события
+    except Exception:
+        cli = getattr(state, 'page_client', None)
+    if cli is not None and not getattr(cli, 'is_deleted', False) \
+            and getattr(cli, 'has_socket_connection', False):
+        async def _run_in_client_context():
+            with cli:
+                return await coro
+        return background_tasks.create(_run_in_client_context())
     return background_tasks.create(coro)
 
 
 def _fire_js(js):
-    """Fire-and-forget run_javascript from a sync lambda (scroll-to-top etc.)."""
-    return _spawn(ui.run_javascript(js))
+    """Fire-and-forget run_javascript from a sync lambda (scroll-to-top etc.).
+
+    ui.run_javascript() возвращает AwaitableResponse, который при создании сам
+    планирует отправку JS (fire_and_forget). Возвращать его наружу нельзя:
+    NiceGUI-обработчик увидит awaitable и попробует await-нуть — гонка с уже
+    отработавшим _fire() даёт RuntimeError. Поэтому просто вызываем и
+    игнорируем ответ.
+    """
+    ui.run_javascript(js)
 
 
 # Set by index_page to its page-local dupes_gallery_ui refreshable; headless
@@ -4875,7 +4938,7 @@ _log_gpu_environment()
 
 def open_file_native(filepath):
     try: os.startfile(filepath) if os.name == 'nt' else subprocess.call(('xdg-open', filepath))
-    except Exception as e: ui.notify(f"Ошибка открытия: {e}", type='negative')
+    except Exception as e: safe_notify(state.page_client, f"Ошибка открытия: {e}", type='negative')
 
 def reveal_file_native(filepath):
     try:
@@ -4892,7 +4955,7 @@ def reveal_file_native(filepath):
             else: # Fallback для остальных Linux
                 subprocess.Popen(['xdg-open', os.path.dirname(filepath)])
     except Exception as e: 
-        ui.notify(f"Ошибка открытия папки: {e}", type='negative')
+        safe_notify(state.page_client, f"Ошибка открытия папки: {e}", type='negative')
 
 def pick_folder_native():
     import tkinter as tk
@@ -5415,7 +5478,7 @@ async def index_page():
         elif action == 'reveal':
             reveal_file_native(path)
         elif action == 'delete':
-            asyncio.create_task(delete_items([path], payload.get('tab', 'dupes'), client=client))
+            _spawn(delete_items([path], payload.get('tab', 'dupes'), client=client))
 
     ui.on('dupeCtxAction', _on_strip_ctx_action)
     # Fallback for the OLD renderer (NiceGUI anchors): server-side menu
@@ -6173,7 +6236,7 @@ async def index_page():
                 if os.name == 'nt':
                     ctypes.windll.ole32.CoUninitialize()
 
-        cli.notify("Удаление файлов...", type='info')
+        safe_notify(cli, "Удаление файлов...", type='info')
         deleted = await run.io_bound(_trash_files)
         
         # File deletion changes existence on disk: invalidate the physical-filter memo
@@ -6197,7 +6260,7 @@ async def index_page():
         else:
             setattr(state, attr_name, [item for item in res_list if item[1] not in paths])
             
-        cli.notify(f"🗑️ Отправлено в корзину: {deleted} шт.", type='positive', color='red')
+        safe_notify(cli, f"🗑️ Отправлено в корзину: {deleted} шт.", type='positive', color='red')
         sel_dict = getattr(state, f"sel_{tab_name}")
         for p in paths:
             if p in sel_dict: del sel_dict[p]
@@ -6207,10 +6270,13 @@ async def index_page():
             # a module constant (FAST_DUPES_REMOVE_CARDS_JS): it takes the path
             # list as one JSON-string argument — no per-path quoting here.
             # Never awaited inline: js_events tasks are slotless and the client
-            # may be mid-connected(); _spawn keeps it fire-and-forget.
-            _spawn(cli.run_javascript(
+            # may be mid-connected(); AwaitableResponse сам отправляет JS в
+            # fire-and-forget режиме при создании —await тут только вредил бы
+            # (гонка с внутренним _fire(): RuntimeError 'must be awaited
+            # immediately after creation or not at all').
+            cli.run_javascript(
                 FAST_DUPES_REMOVE_CARDS_JS + '(' + json.dumps(json.dumps(
-                    [str(p) for p in paths])) + '));'))
+                    [str(p) for p in paths])) + '));')
         refresh_tab_ui(tab_name)
 
     # --- ПАКЕТНЫЕ ДЕЙСТВИЯ (ОПТИМИЗИРОВАНО ДЛЯ O(1) ДОСТУПА) ---
@@ -8099,12 +8165,12 @@ async def index_page():
 
                 async def execute_dupes_action(action='copy'):
                     selected_paths = [p for p, checked in state.sel_dupes.items() if checked]
-                    if not selected_paths: return ui.notify('Ничего не выбрано!', type='warning')
+                    if not selected_paths: return safe_notify(state.page_client, 'Ничего не выбрано!', type='warning')
                         
                     base_dest = await run.io_bound(pick_folder_native)
                     if not base_dest: return
                     
-                    ui.notify(f"Начато {action} для дубликатов...", type='info')
+                    safe_notify(state.page_client, f"Начато {action} для дубликатов...", type='info')
 
                     def _process_dupes_files():
                         success = 0
@@ -8136,7 +8202,7 @@ async def index_page():
                         
                     success, moved_paths = await run.io_bound(_process_dupes_files)
                                     
-                    ui.notify(f'Успешно {action}: {success} файлов', type='positive')
+                    safe_notify(state.page_client, f'Успешно {action}: {success} файлов', type='positive')
                     
                     if action == 'move' and moved_paths:
                         # Files left the tab: cached physical-filter sets are stale
@@ -8155,6 +8221,12 @@ async def index_page():
                             # Оставляем группу, только если в ней все еще есть с чем сравнивать (больше 1 файла)
                             if len(new_g) > 1: new_dupes.append({"name": g["name"], "paths": new_g})
                         state.dupes_results = new_dupes
+                        # Перемещённые пути больше не существуют здесь: чистим и карту
+                        # выделения, иначе следующее «Копировать/Переместить/Удалить
+                        # по группам» действует на несуществующие файлы
+                        # (delete_items чистит sel-словарь так же).
+                        for p in moved_paths:
+                            state.sel_dupes.pop(p, None)
                         await _await_refreshable(_refresh_dupes_gallery())
 
                 async def run_dupes_action():
@@ -8260,12 +8332,12 @@ async def index_page():
 
                 async def execute_cluster_action(action='copy'):
                     selected_paths =[p for p, checked in state.sel_cluster.items() if checked]
-                    if not selected_paths: return ui.notify('Ничего не выбрано!', type='warning')
+                    if not selected_paths: return safe_notify(state.page_client, 'Ничего не выбрано!', type='warning')
                         
                     base_dest = await run.io_bound(pick_folder_native)
                     if not base_dest: return
                     
-                    ui.notify(f"Начато {action} для кластеров...", type='info')
+                    safe_notify(state.page_client, f"Начато {action} для кластеров...", type='info')
 
                     def _process_cluster_files():
                         success = 0
@@ -8297,7 +8369,7 @@ async def index_page():
                         
                     success, moved_paths = await run.io_bound(_process_cluster_files)
                                     
-                    ui.notify(f'Успешно {action}: {success} файлов', type='positive')
+                    safe_notify(state.page_client, f'Успешно {action}: {success} файлов', type='positive')
                     
                     if action == 'move' and moved_paths:
                         new_clusters =[]
@@ -8305,6 +8377,10 @@ async def index_page():
                             new_paths = [item for item in c["paths"] if item not in moved_paths]
                             if new_paths: new_clusters.append({"name": c["name"], "paths": new_paths})
                         state.cluster_results = new_clusters
+                        # Паранойя выделения, как на вкладке дубликатов: убираем
+                        # перемещённые пути из sel_cluster.
+                        for p in moved_paths:
+                            state.sel_cluster.pop(p, None)
                         cluster_gallery_ui.refresh()
 
                 async def run_cluster_action():
