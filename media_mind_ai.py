@@ -4749,6 +4749,9 @@ window.dupePager = function(gid, act){
 window.dupeNotify = function(msg){
   window.__dupeNotify && window.__dupeNotify(String(msg));
 };
+window.dupeCtx = function(gid, p, x, y){
+  window.__dupeCtx && window.__dupeCtx(JSON.stringify({gid: gid, path: p, clientX: x, clientY: y, x: x, y: y}));
+};
 window.dupeInitStrip = function(el){
   if (!el || el._dupeBound) return;
   el._dupeBound = true;
@@ -4776,9 +4779,20 @@ window.dupeInitStrip = function(el){
     var card = e.target.closest ? e.target.closest('.dupe-card') : null;
     if (!card) return;
     e.preventDefault();
-    window.dupeEvent('ctx', gid, card.getAttribute('data-path'), 0);
+    window.dupeCtx(gid, card.getAttribute('data-path'), e.clientX, e.clientY);
   });
 };
+// ui.html strips mount asynchronously (component mount vs socket roundtrip):
+// bind listeners on first pointer activity over the strip — this always
+// happens before click/change/contextmenu and never depends on JS ordering.
+document.addEventListener('mouseover', function(e){
+  var s = e.target && e.target.closest ? e.target.closest('.dupe-strip') : null;
+  if (s) window.dupeInitStrip(s);
+}, true);
+// Fallback for strips that appear already under the pointer after a re-render.
+window.addEventListener('load', function(){
+  document.querySelectorAll('.dupe-strip').forEach(function(s){ window.dupeInitStrip(s); });
+});
 </script>"""
 
 # Shared JS->server bridge for all strips on the page: one endpoint,
@@ -4794,12 +4808,9 @@ async def _fast_dupes_event(gid_str, kind, path, shift):
         await handle_dupes_strip_check(gid, path, bool(shift))
     elif kind == 'folder':
         reveal_file_native(path)
-    elif kind in ('open', 'ctx'):
-        # open_media / context menu live inside the page closure (index_page)
-        await ui.run_javascript(
-            'window.__dupe' + ('Open' if kind == 'open' else 'Ctx')
-            + ' && window.__dupe' + ('Open' if kind == 'open' else 'Ctx')
-            + '(' + json.dumps(str(path)) + ');')
+    elif kind == 'open':
+        # open_media lives inside the page closure (index_page)
+        await ui.run_javascript('window.__dupeOpen && window.__dupeOpen(' + json.dumps(str(path)) + ');')
 
 # ==========================================
 # 5. ВЕРСТКА И ИНТЕРФЕЙС NICEGUI
@@ -4815,13 +4826,18 @@ async def index_page():
     state.fast_group_cards = bool(cfg.get('fast_group_cards', True))
 
     # Shared JS->server bridge for every fast dupes strip on the page:
-    # one js_events endpoint + one soft-render callback, never per-card elements.
-    state.dupes_event_bridge = ui.element('div').style('display:none')
-    state.dupes_event_bridge.on(
-        'dupeEvent',
-        lambda e: asyncio.create_task(_fast_dupes_event(*e.args)),
-        ['detail.gid', 'detail.kind', 'detail.path', 'detail.shift'],
-    )
+    # one js_events endpoint + soft-render/pager hooks, never per-card elements.
+    # NOTE: NiceGUI's client sends a CUSTOM EVENT object as the single emit
+    # argument, so e.args is that object directly (custom events are not
+    # Vue DOM events; 'detail.*' paths match nothing).
+    # NOTE: element stays VISIBLE (display:none would make NiceGUI drop incoming
+    # socket events: ignores_events_when_hidden), just zero-size and inert.
+    state.dupes_event_bridge = ui.element('div').classes('w-0 h-0 p-0 m-0 overflow-hidden pointer-events-none')
+    def _dupe_event_cb(payload):
+        asyncio.create_task(_fast_dupes_event(
+            payload.get('gid'), payload.get('kind'), payload.get('path'), bool(payload.get('shift'))))
+    state.dupes_event_bridge._dupe_event_cb = _dupe_event_cb
+    state.dupes_event_bridge.on('dupeEvent', lambda e: _dupe_event_cb(e.args), ['detail'])
     def _dupe_soft_cb(arg):
         try:
             gids = arg if isinstance(arg, list) else json.loads(arg)
@@ -4834,9 +4850,9 @@ async def index_page():
     state.dupes_event_bridge._dupe_soft_cb = _dupe_soft_cb
     state.dupes_event_bridge.on(
         'dupeSoftRender',
-        lambda e: (_dupe_soft_cb(e.args[0]), dupes_soft_render(
-            [int(g) for g in (e.args[0] if isinstance(e.args[0], list) else json.loads(e.args[0]))])),
-        ['args[0]'],
+        lambda e: (_dupe_soft_cb(e.args), dupes_soft_render(
+            [int(g) for g in (e.args if isinstance(e.args, list) else json.loads(e.args))])),
+        ['detail'],
     )
     def _dupe_pager_cb(arg):
         try:
@@ -4845,11 +4861,20 @@ async def index_page():
             return
         asyncio.create_task(fast_dupes_pagers(payload))
     state.dupes_event_bridge._dupe_pager_cb = _dupe_pager_cb
-    state.dupes_event_bridge.on('dupePager', lambda e: _dupe_pager_cb(e.args[0]), ['args[0]'])
+    state.dupes_event_bridge.on('dupePager', lambda e: _dupe_pager_cb(e.args), ['detail'])
     def _dupe_notify_cb(msg):
         ui.notify(str(msg), type='positive', position='top')
     state.dupes_event_bridge._dupe_notify_cb = _dupe_notify_cb
-    state.dupes_event_bridge.on('dupeNotify', lambda e: _dupe_notify_cb(e.args[0]), ['args[0]'])
+    state.dupes_event_bridge.on('dupeNotify', lambda e: _dupe_notify_cb(e.args), ['detail'])
+    # js_events hook for the media player: window.dupeEvent('open',...) is
+    # relayed through the bridge into open_media (page-closure function).
+    def _dupe_open_dispatch_evt(arg):
+        try:
+            p = arg if isinstance(arg, str) else json.loads(arg)
+        except Exception:
+            return
+        state.dupes_event_bridge._dupe_open_cb(p)
+    state.dupes_event_bridge.on('dupeOpen', lambda e: _dupe_open_dispatch_evt(e.args), ['detail'])
 
     # Head CSS/JS are injected once per page load (not per gallery refresh):
     # the strip listeners bind on mount, so repeated group renders never stack.
@@ -4858,9 +4883,12 @@ async def index_page():
         ui.add_head_html(FAST_DUPES_JS)
         state._fast_dupes_css_done = True
 
-    # ONE shared context menu for the whole dupes tab (both renderers); its
-    # actions run against the last right-clicked card path (state.dupe_ctx_path).
-    with ui.menu().props('auto-close') as dupe_ctx_menu:
+    # ONE shared context menu for the whole dupes tab (both renderers): a
+    # parentless QMenu with target=null; NiceGUI strips 'touch-position' from
+    # ui.menu props, so anchoring at the cursor is done by calling the client
+    # show(pos) method with right-click coordinates. 'fit' keeps it inside the
+    # viewport; max-height lifted via CSS so no item needs inner scrolling.
+    with ui.menu().props('target=null fit auto-close').classes('dupe-ctx-menu') as dupe_ctx_menu:
         ui.menu_item('Скопировать путь', on_click=lambda: ui.clipboard.write(getattr(state, 'dupe_ctx_path', '')))
         ui.menu_item('Копировать картинку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and copy_image_to_clipboard(p))
         ui.menu_item('Открыть папку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and reveal_file_native(p))
@@ -4868,7 +4896,16 @@ async def index_page():
         ui.menu_item('Удалить файл (В корзину)', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and delete_items([p], 'dupes')).classes('text-red-400')
 
     # JS->server hooks that need page-closure objects (media player, context menu):
-    # the shared bridge delegates here via window.__dupeOpen / __dupeCtx.
+    # the shared bridge relays window.dupeEvent payloads to dupeOpen / dupeCtx.
+    def _open_dupe_ctx_menu(pos):
+        # Anchor the cursor-positioned menu at the right-click point: QMenu's
+        # 'pos' prop is only honored on the show() method call (client-side).
+        try:
+            x, y = int(pos.get('clientX', 0)), int(pos.get('clientY', 0))
+        except (TypeError, ValueError, AttributeError):
+            x = y = 0
+        dupe_ctx_menu.run_method('show', [{"x": x, "y": y, "top": y, "left": x}])
+    state.dupe_ctx_open = _open_dupe_ctx_menu
     state.dupes_event_bridge._dupe_ctx_cb = lambda p: (setattr(state, 'dupe_ctx_path', p), dupe_ctx_menu.open())
     def _dupe_open_dispatch(p):
         gid = 0
@@ -4878,8 +4915,14 @@ async def index_page():
                 break
         open_media(dupes_strip_index_of(p), dupes_visible_paths(gid))
     state.dupes_event_bridge._dupe_open_cb = _dupe_open_dispatch
-    state.dupes_event_bridge.on('dupeOpen', lambda e: state.dupes_event_bridge._dupe_open_cb(e.args[0]), ['args[0]'])
-    state.dupes_event_bridge.on('dupeCtx', lambda e: state.dupes_event_bridge._dupe_ctx_cb(e.args[0]), ['args[0]'])
+    def _dupe_ctx_dispatch(arg):
+        try:
+            payload = arg if isinstance(arg, dict) else json.loads(arg)
+        except Exception:
+            return
+        state.dupes_event_bridge._dupe_ctx_cb(payload.get('path', ''))
+        _open_dupe_ctx_menu(payload)
+    state.dupes_event_bridge.on('dupeCtx', lambda e: _dupe_ctx_dispatch(e.args), ['detail'])
 
     def cancel_all_tasks():
         if state.is_processing:
@@ -6478,15 +6521,14 @@ async def index_page():
                                     '</div>')
                             return ''.join(parts)
 
-                        strip_el = ui.html(fast_build_html(), shared_content=False).classes('w-full')
+                        strip_el = ui.html(fast_build_html(), sanitize=False).classes('w-full')
 
                         def fast_render():
-                            html_str = fast_build_html()
-                            # Принудительная замена строки HTML: переиспользованный
-                            # ui.html мог бы не переслать контент повторно
-                            strip_el.clear()
-                            with strip_el:
-                                ui.html(html_str, shared_content=False)
+                            # Content swap on the existing ui.html element. Do NOT
+                            # recreate a child ui.html: NiceGUI 3 rejects <script>
+                            # in ui.html content (ValueError on '</script>') and a
+                            # re-added identical string may also skip the update.
+                            strip_el.content = fast_build_html()
 
                         async def fast_on_pager(gi, act):
                             try:
@@ -6552,7 +6594,8 @@ async def index_page():
                         # слушатели вешаются один раз (el._dupeBound)
                         state.dupes_strips[group_idx] = {
                             'group': group, 'state': fast_state, 'render': fast_render}
-                        await ui.run_javascript('window.dupeInitStrip && window.dupeInitStrip(document.querySelector(\'[data-gid="' + str(group_idx) + '"]\'));')
+                        # Скрипты в head выполняются до отрисовки ленты — слушатели
+                        # вешаются сразу после монтирования DOM (el._dupeBound)
                         return  # быстрый рендер группы завершён
                     is_expanded = {'val': False}
                     inner_page = {'val': 1}
@@ -6617,12 +6660,16 @@ async def index_page():
                                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
 
-                                            # Shared context menu (see dupe_ctx_menu below):
-                                            # one QMenu for the whole tab instead of one per card
+                                            # Shared context menu (see dupe_ctx_menu in index_page):
+                                            # one QMenu for the whole tab; the anchor forwards the
+                                            # right-click coordinates so the menu opens at the cursor
                                             ui.label().style('display:none').on(
                                                 'contextmenu',
-                                                lambda e, p=path: (setattr(state, 'dupe_ctx_path', p), dupe_ctx_menu.open()),
-                                                ['shiftKey'],
+                                                lambda e, p=path: (
+                                                    setattr(state, 'dupe_ctx_path', p),
+                                                    state.dupe_ctx_open(e.args if isinstance(e.args, dict) else {}),
+                                                ),
+                                                ['clientX', 'clientY'],
                                             )
 
                                             # Плеер ограничен текущей группой
