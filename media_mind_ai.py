@@ -4402,6 +4402,11 @@ class AppState:
         self.filter_max_size = 10000.0
         self.filter_orientation = 'Любая'
 
+        # Performance flags (see config.json handling)
+        # fast_group_cards: dupes tab renders each group as one raw-HTML card strip
+        # with delegated events instead of per-card NiceGUI elements.
+        self.fast_group_cards = True
+
     def add_log(self, msg):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
@@ -4623,6 +4628,8 @@ async def index_page():
     state.flatten_structure = bool(cfg.get('flatten_structure', False))
     state.grid_columns = int(cfg.get('grid_columns', 4))
     state.groups_per_page = int(cfg.get('groups_per_page', 5))
+    # Renderer switch for the dupes tab (default fast; old renderer = fallback)
+    state.fast_group_cards = bool(cfg.get('fast_group_cards', True))
 
     def cancel_all_tasks():
         if state.is_processing:
@@ -5166,6 +5173,17 @@ async def index_page():
         except Exception:
             return 0.0, 0, 0
 
+    # Memoized physical-filter results (dupes tab performance).
+    # Key: filter params + sorted path list. The cached set is only returned
+    # when the current path multiset matches exactly, so replacing
+    # state.dupes_results naturally invalidates by key; explicit bumps below
+    # cover filter-param changes and deletions in this tab.
+    _phys_filter_memo = {'ver': 0}
+    _PHYS_MEMO_CAP = 8
+
+    def _bump_phys_memo():
+        _phys_filter_memo['ver'] += 1
+
     async def get_physically_valid_paths_async(paths):
         if not paths: return set()
         min_r = state.filter_min_res
@@ -5176,6 +5194,14 @@ async def index_page():
 
         if min_r <= 0 and max_r >= 10000 and min_s <= 0.0 and max_s >= 10000 and orient == 'Любая':
             return set(paths)
+
+        memo = getattr(state, '_phys_filter_memo', None)
+        if memo is None:
+            memo = {}
+            state._phys_filter_memo = memo
+        memo_key = (min_r, max_r, min_s, max_s, orient, _phys_filter_memo['ver'], tuple(sorted(paths)))
+        if memo_key in memo:
+            return memo[memo_key]
 
         def _filter_task():
             c = search_engine.db_cache.conn.cursor()
@@ -5219,7 +5245,11 @@ async def index_page():
                 search_engine.db_cache.conn.commit()
             return valid
 
-        return await run.io_bound(_filter_task)
+        result = await run.io_bound(_filter_task)
+        if len(memo) >= _PHYS_MEMO_CAP:
+            memo.clear()
+        memo[memo_key] = result
+        return result
 
     async def apply_physical_filters_async(results_list):
         if not results_list: return[]
@@ -5312,6 +5342,10 @@ async def index_page():
         ui.notify("Удаление файлов...", type='info')
         deleted = await run.io_bound(_trash_files)
         
+        # File deletion changes existence on disk: invalidate the physical-filter memo
+        if getattr(state, '_phys_filter_memo', None) is not None:
+            _bump_phys_memo()
+
         # Обновление списков в состоянии делаем в основном потоке
         res_list = getattr(state, attr_name)
         if tab_name == 'dupes':
@@ -6002,8 +6036,16 @@ async def index_page():
         
         def task():
             c = search_engine.db_cache.conn.cursor()
-            c.execute("SELECT path, size_mb, width, height FROM files")
-            info = {r[0]: (r[1], r[2], r[3]) for r in c.fetchall()}
+            # Batched lookup of only the paths present in dupes results
+            # (previously a full-table SELECT loaded metadata for every indexed file)
+            info = {}
+            _auto_paths = [p for g in state.dupes_results for p in g["paths"]]
+            for _i in range(0, len(_auto_paths), 900):
+                _chunk = _auto_paths[_i:_i+900]
+                _ph = ','.join(['?']*len(_chunk))
+                c.execute(f"SELECT path, size_mb, width, height FROM files WHERE path IN ({_ph})", _chunk)
+                for _row in c.fetchall():
+                    info[_row[0]] = _row[1:]
             
             updates = {}
             for group in state.dupes_results:
@@ -6085,12 +6127,13 @@ async def index_page():
                         with ui.column().classes('gap-1 flex-1'):
                             ui.label('Ориентация:').classes('text-xs text-gray-400')
                             ui.select(['Любая', 'Горизонтальная', 'Вертикальная', 'Квадрат'], value='Любая').bind_value(state, 'filter_orientation').classes('w-full')
-                        ui.button('Применить', on_click=dupes_gallery_ui.refresh).props('outline color=orange-800').classes('h-[40px]')
+                        # Filter params changed: drop the memo so fresh values take effect
+                        ui.button('Применить', on_click=lambda: (_bump_phys_memo(), dupes_gallery_ui.refresh())).props('outline color=orange-800').classes('h-[40px]')
 
                 with ui.row().classes('w-full justify-center my-0 items-center gap-4'):
-                    ui.button(icon='chevron_left', on_click=lambda: change_page(-1)).props('flat outline color=white')
+                    ui.button(icon='chevron_left', on_click=lambda: (state._phys_filter_memo and _bump_phys_memo(), change_page(-1))).props('flat outline color=white')
                     ui.label(f'Страница {getattr(state, "dupes_page", 1)} из {total_pages}').classes('text-gray-300 font-bold')
-                    ui.button(icon='chevron_right', on_click=lambda: change_page(1)).props('flat outline color=white')
+                    ui.button(icon='chevron_right', on_click=lambda: (state._phys_filter_memo and _bump_phys_memo(), change_page(1))).props('flat outline color=white')
             
             scroll_id = 'dupes_scroll_area'
             with ui.column().classes('w-full flex-1 overflow-y-auto p-4 relative').props(f'id="{scroll_id}"'):
@@ -6182,12 +6225,13 @@ async def index_page():
                                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
 
-                                            with ui.context_menu():
-                                                ui.menu_item('Скопировать путь', on_click=lambda p=path: ui.clipboard.write(p))
-                                                ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
-                                                ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
-                                                ui.separator()
-                                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'dupes')).classes('text-red-400')
+                                            # Shared context menu (see dupe_ctx_menu below):
+                                            # one QMenu for the whole tab instead of one per card
+                                            ui.label().style('display:none').on(
+                                                'contextmenu',
+                                                lambda e, p=path: (setattr(state, 'dupe_ctx_path', p), dupe_ctx_menu.open()),
+                                                ['shiftKey'],
+                                            )
 
                                             # Плеер ограничен текущей группой
                                             ui.image(f"/thumb/{safe_path}").classes('w-full h-[150px] object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=local_index, paths=group: open_media(idx, paths))
@@ -6201,7 +6245,8 @@ async def index_page():
                                                     ui.label(res_str).classes('text-green-400 font-bold text-xs')
                                                     ui.button(icon='folder', on_click=lambda p=path: reveal_file_native(p)).props('flat round dense color=white size=xs').tooltip('Открыть папку')
                                                 ui.label(size_str).classes('text-yellow-400 font-bold text-xs')
-                                                ui.label(os.path.basename(path)).classes('text-gray-400 text-[10px] truncate w-full').tooltip(path)
+                                                # Native title attribute instead of a per-card QTooltip component
+                                                ui.label(os.path.basename(path)).classes('text-gray-400 text-[10px] truncate w-full').props(f'title={json.dumps(path)}')
 
                                         if (_vi + 1) % 8 == 0:
                                             await asyncio.sleep(0)
@@ -6221,9 +6266,9 @@ async def index_page():
                                         await update_view()
 
                                     with ui.row().classes('w-full justify-center items-center gap-4 py-2 border-t border-gray-700 mt-2'):
-                                        ui.button(icon='chevron_left', on_click=lambda: asyncio.create_task(change_inner_page(-1))).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_left', on_click=lambda: (state._phys_filter_memo and _bump_phys_memo(), asyncio.create_task(change_inner_page(-1)))).props('flat outline color=orange size=sm')
                                         ui.label(f'Под-страница {inner_page["val"]} из {tot_inner_pages}').classes('text-gray-400 text-xs font-bold')
-                                        ui.button(icon='chevron_right', on_click=lambda: asyncio.create_task(change_inner_page(1))).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_right', on_click=lambda: (state._phys_filter_memo and _bump_phys_memo(), asyncio.create_task(change_inner_page(1)))).props('flat outline color=orange size=sm')
 
                         await update_view() # Первичная отрисовка при создании
 
@@ -6231,6 +6276,15 @@ async def index_page():
                     await render_dupe_group(group_idx, group)
                     # Без паузы event-loop блокируется и websocket отстегивается
                     await asyncio.sleep(0)
+
+            # ONE shared context menu for the whole dupes tab; its actions run
+            # against the last right-clicked card path (state.dupe_ctx_path).
+            with ui.menu().props('auto-close') as dupe_ctx_menu:
+                ui.menu_item('Скопировать путь', on_click=lambda: ui.clipboard.write(getattr(state, 'dupe_ctx_path', '')))
+                ui.menu_item('Копировать картинку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and copy_image_to_clipboard(p))
+                ui.menu_item('Открыть папку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and reveal_file_native(p))
+                ui.separator()
+                ui.menu_item('Удалить файл (В корзину)', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and delete_items([p], 'dupes')).classes('text-red-400')
 
             ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=orange-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
@@ -7229,6 +7283,9 @@ async def index_page():
                     ui.notify(f'Успешно {action}: {success} файлов', type='positive')
                     
                     if action == 'move' and moved_paths:
+                        # Files left the tab: cached physical-filter sets are stale
+                        if getattr(state, '_phys_filter_memo', None) is not None:
+                            _bump_phys_memo()
                         new_dupes =[]
                         for g in state.dupes_results:
                             new_g = [item for item in g["paths"] if item not in moved_paths]
