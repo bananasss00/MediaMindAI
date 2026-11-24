@@ -17,13 +17,14 @@ Covers:
     (data-collapsed flips, one scrollable row of cards + chip), Выделить/
     Снять/Инверт. flip delivered checkboxes — including on PAGE 2 (gid is
     page-relative; the old code targeted the wrong group)
-  - strip inner pager (prev/next) for groups > page_size
+  - NO inner pager: an expanded strip renders ALL cards of the group
+    (per-group pagination removed by user decision on BOTH tabs)
   - group rename via the REAL ui.input event path updates the ORIGINAL results
     dict (via strip closure)
   - card checkbox toggles state.sel_dupes, incl. shift-range within a group
   - context-menu action routes to the server dispatcher (ui.on wire)
-  - cluster tab (AI Сортировка): renders fast strips collapsed by default,
-    expands, group actions, inner pager
+  - cluster tab (AI Сортировка): fast strips EXPANDED by default (parity with
+    dupes), collapse to one row + chip, group actions
 
 Run: python tests_fast_dupes_harness.py
 Exit code 0 = all PASS.
@@ -165,7 +166,7 @@ async def main():
               client is not None and mm.state.page_client is client)
 
         # ---- 0) the ui.on wiring itself ------------------------------------
-        need = {'dupeEvent', 'dupeExpand', 'dupePager', 'dupeNotify', 'dupeCtxAction'}
+        need = {'dupeEvent', 'dupeExpand', 'dupeNotify', 'dupeCtxAction'}
         have = registered_types(user)
         check('wiring: all fast-strip events registered on client.layout (ui.on)',
               need <= have, f'missing={need - have}')
@@ -188,7 +189,8 @@ async def main():
                 await asyncio.wait_for(gal.refresh(), timeout=10)
             await drain(0.3)
 
-        # group 3 (page 2) is >150 to exercise the strip pager too
+        # group 3 (page 2) has 200 items to prove an expanded strip renders
+        # ALL of them (no inner pager anymore)
         set_results([40, 40, 40, 200, 40, 40, 40, 40, 40])
         await refresh()
 
@@ -254,13 +256,13 @@ async def main():
         g3_paths = mm.state.dupes_results[3]['paths']
         g0_paths = mm.state.dupes_results[0]['paths']
         h = strip_html(user, strip_ids[0])
-        check('page2: first strip renders the 200-item group', count_cards(h) == 150,
+        check('page2: first strip renders the 200-item group IN FULL', count_cards(h) == 200,
               f'cards={count_cards(h)}')
         click_button(user, mm.state.dupes_strips[0]['buttons']['all'])
         await drain(0.5)
         h = strip_html(user, strip_ids[0])
-        check('page2: Vydelyt checks the RENDERED group (150 visible of 200)',
-              checked_count(h) == 150, f'checked={checked_count(h)}')
+        check('page2: Vydelyt checks the RENDERED group (all 200)',
+              checked_count(h) == 200, f'checked={checked_count(h)}')
         check('page2: selection applied to group 3 paths (all 200)',
               all(mm.state.sel_dupes.get(p) is True for p in g3_paths))
         check('page2: page-1 group 0 untouched',
@@ -272,22 +274,14 @@ async def main():
         click_button(user, mm.state.dupes_strips[0]['buttons']['invert'])
         await drain(0.5)
         check('page2: Invert. re-checks the rendered group',
-              checked_count(strip_html(user, strip_ids[0])) == 150)
+              checked_count(strip_html(user, strip_ids[0])) == 200)
         click_button(user, mm.state.dupes_strips[0]['buttons']['none'])
         await drain(0.3)
 
-        # ---- 3) strip inner pager (>150 expanded) ---------------------------
+        # ---- 3) NO inner pager: expanded strip shows ALL cards --------------
         h = strip_html(user, strip_ids[0])
-        check('pager-strip: present for 200-item group', 'dupe-pager' in h)
-        emit_like_browser(user, 'dupePager', {'tab': 'dupes', 'gid': 0, 'act': 'next'})
-        await drain(0.5)
-        h = strip_html(user, strip_ids[0])
-        check('pager-strip: next -> page 2 of 2 (50 cards)', 'Стр. 2 из 2' in h and count_cards(h) == 50,
-              f'cards={count_cards(h)}')
-        emit_like_browser(user, 'dupePager', {'tab': 'dupes', 'gid': 0, 'act': 'prev'})
-        await drain(0.5)
-        h = strip_html(user, strip_ids[0])
-        check('pager-strip: prev -> page 1 of 2 (150 cards)', 'Стр. 1 из 2' in h and count_cards(h) == 150,
+        check('pager-strip: inner pager removed (200 cards, no Стр. N из M)',
+              'dupe-pager' not in h and 'Стр. ' not in h and count_cards(h) == 200,
               f'cards={count_cards(h)}')
 
         # ---- 4) back to page 1: collapse + group buttons --------------------
@@ -410,16 +404,24 @@ async def main():
         if c_ids:
             ch = strip_html(user, c_ids[0])
             check('cluster: strips carry data-tab=cluster', 'data-tab="cluster"' in ch)
-            check('cluster: collapsed by default (30 cards + chip, one row)',
-                  'data-collapsed="1"' in ch and count_cards(ch) == 30 and '+ ещё 10' in ch,
+            check('cluster: EXPANDED by default (40 cards, parity with dupes)',
+                  'data-collapsed="0"' in ch and count_cards(ch) == 40,
                   f'cards={count_cards(ch)}')
-            check('cluster: toggle button says Развернуть (starts collapsed)',
-                  mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Развернуть',
+            check('cluster: toggle button says Свернуть (starts expanded)',
+                  mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Свернуть',
                   mm.state.cluster_strips[0]['buttons']['toggle'].text)
             click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
             await drain(0.4)
             ch = strip_html(user, c_ids[0])
-            check('cluster: toggle expands (40 cards)',
+            check('cluster: toggle collapses to one row (30 cards + chip)',
+                  'data-collapsed="1"' in ch and count_cards(ch) == 30 and '+ ещё 10' in ch,
+                  f'cards={count_cards(ch)}')
+            check('cluster: toggle button now says Развернуть',
+                  mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Развернуть')
+            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
+            await drain(0.4)
+            ch = strip_html(user, c_ids[0])
+            check('cluster: toggle expands back (all 40 cards)',
                   'data-collapsed="0"' in ch and count_cards(ch) == 40, f'cards={count_cards(ch)}')
             click_button(user, mm.state.cluster_strips[0]['buttons']['all'])
             await drain(0.4)
@@ -429,12 +431,11 @@ async def main():
             click_button(user, mm.state.cluster_strips[0]['buttons']['invert'])
             await drain(0.4)
             check('cluster: Invert. clears all 40', checked_count(strip_html(user, c_ids[0])) == 0)
-            # collapse back for parity
-            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
-            await drain(0.3)
             # chip expand (browser dupeExpand flow) must ALSO sync the native
             # toggle button: the strip alone expanding while the header still
             # says «Развернуть» is exactly the desync bug the e2e run caught.
+            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
+            await drain(0.3)
             emit_like_browser(user, 'dupeExpand', {'tab': 'cluster', 'gid': 0})
             await drain(0.4)
             ch = strip_html(user, c_ids[0])
@@ -442,20 +443,12 @@ async def main():
                   'data-collapsed="0"' in ch
                   and mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Свернуть',
                   f"btn={mm.state.cluster_strips[0]['buttons']['toggle'].text}")
-            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
-            await drain(0.3)
-            # strip inner pager on the 100-item group (gid 1): expand, then page
-            click_button(user, mm.state.cluster_strips[1]['buttons']['toggle'])
-            await drain(0.4)
+            # 100-item group (gid 1): expanded by default -> ALL 100 cards,
+            # no inner pager (per-group pagination removed)
             ch1 = strip_html(user, c_ids[1])
-            check('cluster: 100-item group expands to 60 + pager',
-                  count_cards(ch1) == 60 and 'dupe-pager' in ch1 and 'Стр. 1 из 2' in ch1,
+            check('cluster: 100-item group renders ALL 100 cards (no inner pager)',
+                  count_cards(ch1) == 100 and 'dupe-pager' not in ch1 and 'Стр. ' not in ch1,
                   f'cards={count_cards(ch1)}')
-            emit_like_browser(user, 'dupePager', {'tab': 'cluster', 'gid': 1, 'act': 'next'})
-            await drain(0.4)
-            ch1 = strip_html(user, c_ids[1])
-            check('cluster: pager next -> 40 cards, стр. 2 из 2',
-                  count_cards(ch1) == 40 and 'Стр. 2 из 2' in ch1, f'cards={count_cards(ch1)}')
             # page-relative gid check on page 2 of the cluster tab
             mm.state.cluster_page = 2
             with user:
