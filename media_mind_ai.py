@@ -113,7 +113,7 @@ from PIL import Image, ImageFile
 from huggingface_hub import snapshot_download
 from sentence_transformers import SentenceTransformer, CrossEncoder, util
 from transformers import AutoImageProcessor, AutoModelForImageClassification, SiglipForImageClassification
-from nicegui import app, ui, run, context
+from nicegui import app, ui, run, context, background_tasks
 from fastapi.responses import FileResponse, Response
 
 # Локальная модель
@@ -4430,6 +4430,44 @@ class AppState:
         self.full_log_history.append(line)
 
 state = AppState()
+
+
+def _spawn(coro):
+    """Schedule a coroutine or an already-created asyncio.Task.
+
+    NiceGUI awaits only the VALUE returned by a handler: `lambda: (cond,
+    async_fn())` builds a tuple and discards the coroutine created for
+    async_fn -> 'coroutine was never awaited' and the action never runs
+    (this is why the dupes page arrows did nothing). Schedule it instead.
+    """
+    if isinstance(coro, asyncio.Task):  # e.g. asyncio.create_task(...) in lambdas
+        return coro
+    return background_tasks.create(coro)
+
+
+def _fire_js(js):
+    """Fire-and-forget run_javascript from a sync lambda (scroll-to-top etc.)."""
+    return _spawn(ui.run_javascript(js))
+
+
+# Set by index_page to its page-local dupes_gallery_ui refreshable; headless
+# tests/harnesses re-render the gallery without introspecting page closures.
+_dupes_gallery_ref = None
+
+
+# js_events payload sanity: NiceGUI delivers the client's single emit argument
+# as e.args (dict). An optional debug hook (harness / debugging) observes the
+# raw wire format without changing behavior. Read lazily so tests can set the
+# env var after this module was imported.
+def _fast_log_evt(name, arg):
+    logpath = os.environ.get('MM_DEBUG_JS_LOG', '')
+    if logpath:
+        try:
+            with open(logpath, 'a', encoding='utf-8') as _f:
+                _f.write(f'{name}: {type(arg).__name__} {str(arg)[:160]}\n')
+        except OSError:
+            pass
+
 search_engine = SearchEngine(
     log_callback=lambda m: state.add_log(m),
     progress_callback=lambda p, m: setattr(state, 'status_text', m) or setattr(state, 'progress', p)
@@ -4483,24 +4521,92 @@ def dupes_soft_render(gids):
                                 for g in state.dupes_page_groups for p in g}
     return True
 
+async def _handle_shift_click_impl(e, idx, path, tab, custom_paths=None):
+    """Shift-range selection on a gallery checkbox (module level: shared by the
+    page-closure handlers AND the fast dupes strip bridge events)."""
+    is_shift = isinstance(e.args, dict) and e.args.get('shiftKey', False)
+    await asyncio.sleep(0.05)
+
+    sel_dict = getattr(state, f"sel_{tab}")
+
+    # Если передали кастомный список (для вкладок со сложной структурой вроде dupes)
+    if custom_paths is not None:
+        all_p = list(custom_paths)
+    elif tab in ('dupes', 'cluster'):
+        all_p = [p for g in getattr(state, f'{tab}_results') for p in g['paths']]
+    else:
+        all_p = [i[1] for i in getattr(state, f'{tab}_results')]
+
+    last_idx = getattr(state, f'last_clicked_{tab}', None)
+
+    if not is_shift:
+        # Plain click: the DOM already flipped the box; mirror it into the
+        # server dict (source of truth for delete/copy/auto-select). Without
+        # this toggle, fast-strip clicks never reached state.sel_dupes.
+        sel_dict[path] = not sel_dict.get(path, False)
+        setattr(state, f'last_clicked_{tab}', idx)
+    else:
+        if last_idx is not None and last_idx < len(all_p) and idx < len(all_p):
+            start = min(idx, last_idx)
+            end = max(idx, last_idx)
+            target_val = sel_dict.get(path, True)
+            for i in range(start, end + 1):
+                sel_dict[all_p[i]] = target_val
+
+
+def _dupes_shift_click(e, idx, path, tab, custom_paths=None):
+    """Server-side checkbox click for the FAST dupes strips (module level).
+
+    The page-closure handle_shift_click is a LOCAL function of index_page and
+    does not exist in this module's globals — fast-path callers (strip check
+    events) must not reference it by the bare name (NameError).
+    """
+    return _spawn(_handle_shift_click_impl(e, idx, path, tab, custom_paths))
+
+
 async def handle_dupes_strip_check(gid, path, shift):
     """Checkbox change from a fast strip card (server dict stays the source of truth)."""
     if gid < len(state.dupes_page_groups) and path in state.dupes_page_groups[gid]:
         vis = dupes_visible_paths(gid)
+        if path not in vis:
+            # Stale DOM (card removed / paged away between mount and click):
+            # plain toggle, never index() a missing path.
+            state.sel_dupes[path] = not state.sel_dupes.get(path, False)
+            return
         state._dupes_visible_cache = (0, vis)  # start offset is 0 for the visible slice
-        await handle_shift_click(SimpleNamespace(args={'shiftKey': shift}),
-                                 vis.index(path), path, 'dupes', vis)
+        # NO sleep here: this runs inline inside a js_events handler task; the
+        # old 50ms pause let other events interleave and stalled the bridge.
+        await _handle_shift_click_impl(SimpleNamespace(args={'shiftKey': shift}),
+                                       vis.index(path), path, 'dupes', vis)
     else:
         state.sel_dupes[path] = not state.sel_dupes.get(path, False)
-    # Sync DOM from server state (cheap per-card patch, no full re-render)
+    # Sync DOM from server state (cheap per-card patch, no full re-render).
+    # Fire-and-forget: awaiting run_javascript inside a slotless js_events
+    # task can interleave client.connected() waits (see _fast_dupes_js notes).
     if gid in state.dupes_strips:
         checked = bool(state.sel_dupes.get(path, False))
         state.dupes_rendered_sel[path] = checked
-        await _fast_dupes_js(
+        # Fire-and-forget ONLY (never awaited): inside js_events tasks the
+        # client may be mid-connected() wait; awaiting the response here is
+        # exactly the documented AwaitableResponse misuse. The server dict is
+        # already correct — the DOM patch is best-effort.
+        _fast_dupes_js(
             'var c=document.querySelector(\'.dupe-strip[data-gid="' + str(gid)
             + '"] .dupe-card[data-path="' + path.replace('"', '\\\\"') + '"]\');'
             'if (c) c.querySelector(".dupe-ckbox").checked = '
             + ('true' if checked else 'false') + ';')
+
+# JS for the fast dupes path: remove DOM cards whose data-path equals one of
+# the given paths (passed as ONE JSON-string argument). Written with double
+# quotes only, so Python concatenation never nests conflicting quote types.
+FAST_DUPES_REMOVE_CARDS_JS = (
+    "(function(pathsJson){"
+    "JSON.parse(pathsJson).forEach(function(p){"
+    "document.querySelectorAll('.dupe-card[data-path=\"' + p.replace(/\"/g, '\\\\\"') + '\"]').forEach"
+    "(function(c){c.parentNode && c.parentNode.removeChild(c);});"
+    "});})"
+)
+
 
 def _log_gpu_environment():
     """Диагностика GPU при старте: сразу видно, почему программа может работать на CPU."""
@@ -4883,14 +4989,27 @@ document.addEventListener('click', function(e){
 
 # Shared JS->server bridge for all strips on the page: one endpoint,
 # never one NiceGUI element per card/group.
-async def _fast_dupes_js(js):
-    """run_javascript bound to the page client captured at render time
-    (js_events coroutines have an empty slot stack -> ui.run_javascript fails)."""
-    client = getattr(state, 'page_client', None)
-    if client is not None:
-        await client.run_javascript(js)
-    else:
-        await ui.run_javascript(js)
+def _fast_dupes_js(js):
+    """Fire-and-forget run_javascript on the page client captured at render
+    time (js_events coroutines have an empty slot stack -> ui.run_javascript
+    fails there). Returns the Task so awaiting callers may await it later;
+    NEVER await this inline inside a slotless js_events task: the pending
+    client.connected() wait would interleave between the caller's steps.
+
+    The response is awaited INSIDE a wrapper coroutine (never by an outer
+    await of this helper's return value): NiceGUI 3.10 raises 'AwaitableResponse
+    must be awaited immediately after creation or not at all' when the outer
+    task awaits it after _spawn scheduled the task past its first step —
+    reproducible in ASGI-simulated tests where client.connected() resolves
+    while the awaiting task is suspended."""
+    client = getattr(state, 'page_client', None) or ui
+
+    async def _run_js():
+        try:
+            await client.run_javascript(js)
+        except Exception:
+            pass  # timeout / disconnected client: DOM patch is best-effort
+    return _spawn(_run_js())
 
 async def _fast_dupes_event(gid_str, kind, path, shift):
     if state.current_tab != 'Dupes':
@@ -4911,8 +5030,8 @@ async def _fast_dupes_event(gid_str, kind, path, shift):
         # is resolved by NiceGUI's background receive task, not inline).
         if not getattr(state, '_dupe_open_hook_ready', False):
             state._dupe_open_hook_ready = True
-            await _fast_dupes_js('window.__dupeOpen=function(p){emitEvent("dupeOpen",p);};')
-        asyncio.create_task(_fast_dupes_js('window.__dupeOpen && window.__dupeOpen(' + json.dumps(str(path)) + ');'))
+            _fast_dupes_js('window.__dupeOpen=function(p){emitEvent("dupeOpen",p);};')
+        _fast_dupes_js('window.__dupeOpen && window.__dupeOpen(' + json.dumps(str(path)) + ');')
 
 # ==========================================
 # 5. ВЕРСТКА И ИНТЕРФЕЙС NICEGUI
@@ -4955,12 +5074,18 @@ async def index_page():
         # an async refreshable — NiceGUI wraps its re-render in a background task.
         dupes_gallery_ui.refresh()
 
-    def _refresh_dupes_gallery():
+    def _refresh_dupes_gallery(refresh_cb=None):
         # Async refreshable: must be awaited, otherwise the re-render coroutine
         # runs detached in a background task and its exceptions are swallowed.
+        # refresh_cb (optional, test/debug): receives the refreshable instance
+        # so a harness can await .refresh() directly instead of introspecting
+        # closures (the ui.refreshable descriptor wraps attribute access).
+        if refresh_cb is not None:
+            refresh_cb(dupes_gallery_ui)
         return dupes_gallery_ui.refresh()
 
     def _dupe_event_cb(payload):
+        _fast_log_evt('dupeEvent', payload)
         asyncio.create_task(_fast_dupes_event(
             payload.get('gid'), payload.get('kind'), payload.get('path'), bool(payload.get('shift'))))
     state.dupes_event_bridge._dupe_event_cb = _dupe_event_cb
@@ -4993,9 +5118,16 @@ async def index_page():
         ['detail'],
     )
     def _dupe_pager_cb(arg):
+        _fast_log_evt('dupePager', arg)
         try:
             payload = arg if isinstance(arg, dict) else json.loads(arg)
-            gid = int(payload.get('gid', -1))
+            # The strip pager's client event is {gid, act} — it must NEVER be
+            # treated as a page-arrow click (same bridge event name).
+            if 'act' in payload:
+                gid = int(payload.get('gid', -1))
+            else:
+                gid = -1
+                _spawn(change_page(1 if payload.get('d', 1) >= 0 else -1))
         except (TypeError, ValueError, AttributeError):
             return
         # Only the clicked group's strip re-renders: a per-group callback lives
@@ -5017,6 +5149,7 @@ async def index_page():
         if strip is not None:
             fn(strip)
     def _dupe_header_cb(arg):
+        _fast_log_evt('e_header_cb', arg)
         # Клик по шапке: развернуть/свернуть ленту (сворачивание доступно всегда,
         # даже для маленьких групп — это требование пользователя).
         def _toggle(strip):
@@ -5027,6 +5160,7 @@ async def index_page():
     state.dupes_event_bridge._dupe_header_cb = _dupe_header_cb
     state.dupes_event_bridge.on('dupeHeader', lambda e: _dupe_header_cb(e.args), ['detail'])
     def _dupe_expand_cb(arg):
+        _fast_log_evt('e_expand_cb', arg)
         def _expand(strip):
             if not strip['state']['expanded']:
                 strip['state']['expanded'] = True
@@ -5036,6 +5170,7 @@ async def index_page():
     state.dupes_event_bridge._dupe_expand_cb = _dupe_expand_cb
     state.dupes_event_bridge.on('dupeExpand', lambda e: _dupe_expand_cb(e.args), ['detail'])
     def _dupe_group_action_cb(arg):
+        _fast_log_evt('e_group_action_cb', arg)
         try:
             payload = arg if isinstance(arg, dict) else json.loads(arg)
             gid = int(payload.get('gid', -1))
@@ -5059,6 +5194,7 @@ async def index_page():
     state.dupes_event_bridge._dupe_group_action_cb = _dupe_group_action_cb
     state.dupes_event_bridge.on('dupeGroupAction', lambda e: _dupe_group_action_cb(e.args), ['detail'])
     def _dupe_group_name_cb(arg):
+        _fast_log_evt('e_group_name_cb', arg)
         try:
             payload = arg if isinstance(arg, dict) else json.loads(arg)
             gid = int(payload.get('gid', -1))
@@ -5106,11 +5242,13 @@ async def index_page():
     # socket events for display:none elements); position:fixed escapes it.
     dupe_ctx_html.classes('w-0 h-0 p-0 m-0 overflow-hidden pointer-events-none')
     def _dupe_ctx_action_cb(payload):
+        _fast_log_evt('dupeCtxAction', payload)
         try:
             payload = payload if isinstance(payload, dict) else json.loads(payload)
         except Exception:
             return
         action, path = payload.get('action', ''), payload.get('path', '')
+        _fast_log_evt('dupeCtxAction:dispatch', (action, path))
         if not path:
             return
         state.dupe_ctx_path = path
@@ -5154,7 +5292,10 @@ async def index_page():
             x, y = int(pos.get('clientX', 0)), int(pos.get('clientY', 0))
         except (TypeError, ValueError, AttributeError):
             x = y = 0
-        dupe_ctx_menu.run_method('show', [{"x": x, "y": y, "top": y, "left": x}])
+        # Fire-and-forget (never awaited inline): run_method's AwaitableResponse
+        # must be awaited immediately or not at all, and js_events/simulated
+        # contexts cannot await it safely.
+        _spawn(dupe_ctx_menu.run_method('show', [{"x": x, "y": y, "top": y, "left": x}]))
     state.dupe_ctx_open = _open_dupe_ctx_menu
     def _dupe_open_dispatch(p):
         gid = 0
@@ -5906,10 +6047,14 @@ async def index_page():
             if p in sel_dict: del sel_dict[p]
         # Быстрый рендер: DOM живёт между полными ре-рендерами — убираем удалённые карточки сразу
         if tab_name == 'dupes' and state.fast_group_cards and getattr(state, 'dupes_strips', None):
-            for p in paths:
-                await cli.run_javascript(
-                    'document.querySelectorAll(\'.dupe-card[data-path="' + p.replace('"', '\\\\"') + '"]\')'
-                    '.forEach(function(c){ c.parentNode && c.parentNode.removeChild(c); });')
+            # One JS call for ALL deleted paths (single task). The JS string is
+            # a module constant (FAST_DUPES_REMOVE_CARDS_JS): it takes the path
+            # list as one JSON-string argument — no per-path quoting here.
+            # Never awaited inline: js_events tasks are slotless and the client
+            # may be mid-connected(); _spawn keeps it fire-and-forget.
+            _spawn(cli.run_javascript(
+                FAST_DUPES_REMOVE_CARDS_JS + '(' + json.dumps(json.dumps(
+                    [str(p) for p in paths])) + '));'))
         refresh_tab_ui(tab_name)
 
     # --- ПАКЕТНЫЕ ДЕЙСТВИЯ (ОПТИМИЗИРОВАНО ДЛЯ O(1) ДОСТУПА) ---
@@ -5991,25 +6136,7 @@ async def index_page():
             refresh_tab_ui(tab)
 
     async def handle_shift_click(e, idx, path, tab, custom_paths=None):
-        is_shift = isinstance(e.args, dict) and e.args.get('shiftKey', False)
-        await asyncio.sleep(0.05) 
-        
-        sel_dict = getattr(state, f"sel_{tab}")
-        
-        # Если передали кастомный список (для вкладок со сложной структурой вроде dupes)
-        all_p = custom_paths if custom_paths is not None else[p for i in getattr(state, f"{tab}_results") for p in[i[1]]]
-
-        last_idx = getattr(state, f'last_clicked_{tab}', None)
-
-        if not is_shift:
-            setattr(state, f'last_clicked_{tab}', idx)
-        else:
-            if last_idx is not None and last_idx < len(all_p) and idx < len(all_p):
-                start = min(idx, last_idx)
-                end = max(idx, last_idx)
-                target_val = sel_dict.get(path, True)
-                for i in range(start, end + 1):
-                    sel_dict[all_p[i]] = target_val
+        await _handle_shift_click_impl(e, idx, path, tab, custom_paths)
 
     async def set_all(tab, value):
         # Даем UI перерисоваться перед лагом
@@ -6084,10 +6211,10 @@ async def index_page():
                         ui.toggle(['Все', 'Картинки', 'Видео'], value=state.search_res_filter, on_change=apply_filter).classes('text-xs ml-2')
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters', not getattr(state, 'show_phys_filters', False)), search_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.button('HTML Экспорт', icon='html', on_click=lambda: export_html_action('search')).props('color=purple dense outline')
-                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: execute_batch('copy', 'search', chk_prefix_search.value)).props('color=blue dense')
-                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: execute_batch('move', 'search', chk_prefix_search.value)).props('color=red dense')
-                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_search.items() if c], 'search')).props('color=red-10 text-white dense')
+                        ui.button('HTML Экспорт', icon='html', on_click=lambda: _spawn(export_html_action('search'))).props('color=purple dense outline')
+                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: _spawn(execute_batch('copy', 'search', chk_prefix_search.value))).props('color=blue dense')
+                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_batch('move', 'search', chk_prefix_search.value))).props('color=red dense')
+                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_search.items() if c], 'search'))).props('color=red-10 text-white dense')
                 
                 if getattr(state, 'show_phys_filters', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6128,7 +6255,7 @@ async def index_page():
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-blue-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                ui.checkbox().bind_value(state.sel_search, path).on('click', lambda e, i=global_index, p=path: handle_shift_click(e, i, p, 'search'), ['shiftKey'])
+                                ui.checkbox().bind_value(state.sel_search, path).on('click', lambda e, i=global_index, p=path: _dupes_shift_click(e, i, p, 'search'), ['shiftKey'])
                             
                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6138,7 +6265,7 @@ async def index_page():
                                 ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
                                 ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                 ui.separator()
-                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'search')).classes('text-red-400')
+                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: _spawn(delete_items([p], 'search'))).classes('text-red-400')
 
                             if os.path.splitext(path)[1].lower() in SUPPORTED_TEXTS:
                                 ui.icon('article', size='4rem').classes('w-full aspect-square flex items-center justify-center bg-gray-900 cursor-pointer text-gray-500').on('click', lambda p=path: open_file_native(p))
@@ -6150,7 +6277,7 @@ async def index_page():
                                 ui.button(icon='folder', on_click=lambda p=path: reveal_file_native(p)).props('flat round dense color=white')
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
 
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=blue').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=blue').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     @ui.refreshable
     async def aesthetic_gallery_ui():
@@ -6190,10 +6317,10 @@ async def index_page():
                         ui.toggle(['Все', 'Картинки', 'Видео'], value=state.aes_res_filter, on_change=apply_filter).classes('text-xs ml-2')
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters', not getattr(state, 'show_phys_filters', False)), aesthetic_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.button('HTML Экспорт', icon='html', on_click=lambda: export_html_action('aes')).props('color=purple dense outline')
-                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: execute_batch('copy', 'aes', chk_prefix_aes.value)).props('color=yellow-800 dense')
-                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: execute_batch('move', 'aes', chk_prefix_aes.value)).props('color=red dense')
-                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_aes.items() if c], 'aes')).props('color=red-10 text-white dense')
+                        ui.button('HTML Экспорт', icon='html', on_click=lambda: _spawn(export_html_action('aes'))).props('color=purple dense outline')
+                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: _spawn(execute_batch('copy', 'aes', chk_prefix_aes.value))).props('color=yellow-800 dense')
+                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_batch('move', 'aes', chk_prefix_aes.value))).props('color=red dense')
+                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_aes.items() if c], 'aes'))).props('color=red-10 text-white dense')
 
                 if getattr(state, 'show_phys_filters', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6234,7 +6361,7 @@ async def index_page():
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-yellow-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                ui.checkbox().bind_value(state.sel_aes, path).on('click', lambda e, i=global_index, p=path: handle_shift_click(e, i, p, 'aes'),['shiftKey'])
+                                ui.checkbox().bind_value(state.sel_aes, path).on('click', lambda e, i=global_index, p=path: _dupes_shift_click(e, i, p, 'aes'),['shiftKey'])
 
                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6244,7 +6371,7 @@ async def index_page():
                                 ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
                                 ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                 ui.separator()
-                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'aes')).classes('text-red-400')
+                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: _spawn(delete_items([p], 'aes'))).classes('text-red-400')
 
                             ui.image(f"/thumb/{safe_path}").classes('w-full aspect-square object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=global_index: open_media(idx, all_paths))
                             
@@ -6253,7 +6380,7 @@ async def index_page():
                                 if avg_score != max_score: ui.label(f"Пик: {max_score:.2f}").classes('text-xs text-gray-500')
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
 
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=yellow-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=yellow-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     @ui.refreshable
     async def nsfw_gallery_ui():
@@ -6293,10 +6420,10 @@ async def index_page():
                         ui.toggle(['Все', 'Картинки', 'Видео'], value=state.nsfw_res_filter, on_change=apply_filter).classes('text-xs ml-2')
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters', not getattr(state, 'show_phys_filters', False)), nsfw_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.button('HTML Экспорт', icon='html', on_click=lambda: export_html_action('nsfw')).props('color=purple dense outline')
-                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: execute_batch('copy', 'nsfw', chk_prefix_nsfw.value)).props('color=red-800 dense')
-                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: execute_batch('move', 'nsfw', chk_prefix_nsfw.value)).props('color=red dense')
-                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_nsfw.items() if c], 'nsfw')).props('color=red-10 text-white dense')
+                        ui.button('HTML Экспорт', icon='html', on_click=lambda: _spawn(export_html_action('nsfw'))).props('color=purple dense outline')
+                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: _spawn(execute_batch('copy', 'nsfw', chk_prefix_nsfw.value))).props('color=red-800 dense')
+                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_batch('move', 'nsfw', chk_prefix_nsfw.value))).props('color=red dense')
+                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_nsfw.items() if c], 'nsfw'))).props('color=red-10 text-white dense')
 
                 if getattr(state, 'show_phys_filters', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6337,7 +6464,7 @@ async def index_page():
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-red-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                ui.checkbox().bind_value(state.sel_nsfw, path).on('click', lambda e, i=global_index, p=path: handle_shift_click(e, i, p, 'nsfw'), ['shiftKey'])
+                                ui.checkbox().bind_value(state.sel_nsfw, path).on('click', lambda e, i=global_index, p=path: _dupes_shift_click(e, i, p, 'nsfw'), ['shiftKey'])
 
                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6347,7 +6474,7 @@ async def index_page():
                                 ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
                                 ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                 ui.separator()
-                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'nsfw')).classes('text-red-400')
+                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: _spawn(delete_items([p], 'nsfw'))).classes('text-red-400')
 
                             ui.image(f"/thumb/{safe_path}").classes('w-full aspect-square object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=global_index: open_media(idx, all_paths))
                             
@@ -6358,7 +6485,7 @@ async def index_page():
                             ui.label(top_label.upper()).classes('text-xs text-gray-400 font-bold px-2')
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
 
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=red-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=red-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     @ui.refreshable
     async def face_gallery_ui():
@@ -6398,10 +6525,10 @@ async def index_page():
                         ui.toggle(['Все', 'Картинки', 'Видео'], value=state.face_res_filter, on_change=apply_filter).classes('text-xs ml-2')
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters', not getattr(state, 'show_phys_filters', False)), face_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.button('HTML Экспорт', icon='html', on_click=lambda: export_html_action('face')).props('color=purple dense outline')
-                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: execute_batch('copy', 'face', chk_prefix_face.value)).props('color=teal-800 dense')
-                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: execute_batch('move', 'face', chk_prefix_face.value)).props('color=red dense')
-                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_face.items() if c], 'face')).props('color=red-10 text-white dense')
+                        ui.button('HTML Экспорт', icon='html', on_click=lambda: _spawn(export_html_action('face'))).props('color=purple dense outline')
+                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: _spawn(execute_batch('copy', 'face', chk_prefix_face.value))).props('color=teal-800 dense')
+                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_batch('move', 'face', chk_prefix_face.value))).props('color=red dense')
+                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_face.items() if c], 'face'))).props('color=red-10 text-white dense')
 
                 if getattr(state, 'show_phys_filters', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6442,7 +6569,7 @@ async def index_page():
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-teal-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                ui.checkbox().bind_value(state.sel_face, path).on('click', lambda e, i=global_index, p=path: handle_shift_click(e, i, p, 'face'),['shiftKey'])
+                                ui.checkbox().bind_value(state.sel_face, path).on('click', lambda e, i=global_index, p=path: _dupes_shift_click(e, i, p, 'face'),['shiftKey'])
 
                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6452,7 +6579,7 @@ async def index_page():
                                 ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
                                 ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                 ui.separator()
-                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'face')).classes('text-red-400')
+                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: _spawn(delete_items([p], 'face'))).classes('text-red-400')
 
                             ui.image(f"/thumb/{safe_path}").classes('w-full aspect-square object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=global_index: open_media(idx, all_paths))
                             
@@ -6461,7 +6588,7 @@ async def index_page():
                                 ui.button(icon='folder', on_click=lambda p=path: reveal_file_native(p)).props('flat round dense color=white')
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
 
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=teal-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=teal-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     # --- КОМПОНЕНТ ГАЛЕРЕИ ТЕГОВ ---
     @ui.refreshable
@@ -6503,12 +6630,12 @@ async def index_page():
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters', not getattr(state, 'show_phys_filters', False)), tags_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
                         # Новые кнопки экспорта TXT
-                        ui.button('TXT (Рядом) ✔', icon='description', on_click=lambda: execute_batch('export_txt_inplace', 'tags', False, True, tags_threshold.value)).props('color=pink-900 dense').tooltip('Сохранить .txt файлы с тегами в ту же папку к оригиналам')
-                        ui.button('TXT (В папку) ✔', icon='folder_copy', on_click=lambda: execute_batch('export_txt', 'tags', False, True, tags_threshold.value)).props('color=pink-800 dense').tooltip('Сохранить ТОЛЬКО .txt файлы в отдельную папку (удобно для датасетов)')
+                        ui.button('TXT (Рядом) ✔', icon='description', on_click=lambda: _spawn(execute_batch('export_txt_inplace', 'tags', False, True, tags_threshold.value))).props('color=pink-900 dense').tooltip('Сохранить .txt файлы с тегами в ту же папку к оригиналам')
+                        ui.button('TXT (В папку) ✔', icon='folder_copy', on_click=lambda: _spawn(execute_batch('export_txt', 'tags', False, True, tags_threshold.value))).props('color=pink-800 dense').tooltip('Сохранить ТОЛЬКО .txt файлы в отдельную папку (удобно для датасетов)')
                         
-                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: execute_batch('copy', 'tags', False, chk_txt_tags.value, tags_threshold.value)).props('color=blue-800 dense outline').tooltip('Копировать картинки (и .txt, если стоит галочка ниже)')
-                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: execute_batch('move', 'tags', False, chk_txt_tags.value, tags_threshold.value)).props('color=red dense outline')
-                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_tags.items() if c], 'tags')).props('color=red-10 text-white dense')
+                        ui.button('Копировать ✔', icon='content_copy', on_click=lambda: _spawn(execute_batch('copy', 'tags', False, chk_txt_tags.value, tags_threshold.value))).props('color=blue-800 dense outline').tooltip('Копировать картинки (и .txt, если стоит галочка ниже)')
+                        ui.button('Переместить ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_batch('move', 'tags', False, chk_txt_tags.value, tags_threshold.value))).props('color=red dense outline')
+                        ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_tags.items() if c], 'tags'))).props('color=red-10 text-white dense')
 
                 if getattr(state, 'show_phys_filters', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6553,7 +6680,7 @@ async def index_page():
                         
                         with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-pink-500 transition-colors p-0 overflow-hidden relative'):
                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                ui.checkbox().bind_value(state.sel_tags, path).on('click', lambda e, i=global_index, p=path: handle_shift_click(e, i, p, 'tags'), ['shiftKey'])
+                                ui.checkbox().bind_value(state.sel_tags, path).on('click', lambda e, i=global_index, p=path: _dupes_shift_click(e, i, p, 'tags'), ['shiftKey'])
 
                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6563,7 +6690,7 @@ async def index_page():
                                 ui.menu_item('Копировать картинку', on_click=lambda p=path: copy_image_to_clipboard(p))
                                 ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                 ui.separator()
-                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: delete_items([p], 'tags')).classes('text-red-400')
+                                ui.menu_item('Удалить файл (В корзину)', on_click=lambda p=path: _spawn(delete_items([p], 'tags'))).classes('text-red-400')
 
                             ui.image(f"/thumb/{safe_path}").classes('w-full aspect-square object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=global_index: open_media(idx, all_paths))
                             
@@ -6572,7 +6699,7 @@ async def index_page():
                                 ui.button(icon='sell', on_click=lambda p=path, d=tags_dict: show_tags_debug(p, d)).props('flat round dense color=white').tooltip('Все теги')
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
                         
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=pink-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=pink-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     async def auto_select_worst_dupes():
         ui.notify("Анализ всех файлов (в т.ч. скрытых)...", type="info")
@@ -6613,6 +6740,8 @@ async def index_page():
 
     @ui.refreshable
     async def dupes_gallery_ui():
+        global _dupes_gallery_ref
+        _dupes_gallery_ref = dupes_gallery_ui  # page-local -> module-level (harness)
         if not state.dupes_results:
             ui.label("Найденные дубликаты появятся здесь...").classes("text-gray-400 m-4")
             return
@@ -6643,6 +6772,12 @@ async def index_page():
             state.dupes_page = max(1, min(total_pages, getattr(state, 'dupes_page', 1) + d))
             await _await_refreshable(_refresh_dupes_gallery())
 
+        def _bump_phys_memo_if():
+            # Only invalidate the physical-filter memo when one actually exists
+            # (attribute is created lazily by get_physically_valid_paths_async).
+            if getattr(state, '_phys_filter_memo', None) is not None:
+                _bump_phys_memo()
+
         with ui.column().classes('w-full h-full flex flex-col p-0 m-0 gap-0 relative'):
             with ui.column().classes('w-full shrink-0 bg-gray-900 p-4 pb-2 border-b border-gray-800 z-20 gap-0 shadow-md'):
                 with ui.row().classes('w-full flex justify-between items-center p-2 bg-gray-800 rounded-lg mb-2'):
@@ -6652,9 +6787,9 @@ async def index_page():
                         ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: set_all('dupes', False), once=True)).props('outline color=white dense')
                         ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters_dupes', not getattr(state, 'show_phys_filters_dupes', False)), _refresh_dupes_gallery_sync())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.button('Копировать по группам ✔', icon='content_copy', on_click=lambda: execute_dupes_action('copy')).props('color=orange-800 text-white font-bold dense')
-                        ui.button('Переместить по группам ✔', icon='drive_file_move', on_click=lambda: execute_dupes_action('move')).props('color=orange-600 text-white font-bold dense')
-                        ui.button('УДАЛИТЬ ВЫДЕЛЕННЫЕ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_dupes.items() if c], 'dupes')).props('color=red-10 text-white dense')
+                        ui.button('Копировать по группам ✔', icon='content_copy', on_click=lambda: _spawn(execute_dupes_action('copy'))).props('color=orange-800 text-white font-bold dense')
+                        ui.button('Переместить по группам ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_dupes_action('move'))).props('color=orange-600 text-white font-bold dense')
+                        ui.button('УДАЛИТЬ ВЫДЕЛЕННЫЕ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_dupes.items() if c], 'dupes'))).props('color=red-10 text-white dense')
 
                 if getattr(state, 'show_phys_filters_dupes', False):
                     with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -6675,9 +6810,9 @@ async def index_page():
                         ui.button('Применить', on_click=lambda: (_bump_phys_memo(), _refresh_dupes_gallery_sync())).props('outline color=orange-800').classes('h-[40px]')
 
                 with ui.row().classes('w-full justify-center my-0 items-center gap-4'):
-                    ui.button(icon='chevron_left', on_click=lambda: (getattr(state, '_phys_filter_memo', None) and _bump_phys_memo(), change_page(-1))).props('flat outline color=white')
+                    ui.button(icon='chevron_left', on_click=lambda: (_bump_phys_memo_if(), _spawn(change_page(-1)))).props('flat outline color=white')
                     ui.label(f'Страница {getattr(state, "dupes_page", 1)} из {total_pages}').classes('text-gray-300 font-bold')
-                    ui.button(icon='chevron_right', on_click=lambda: (getattr(state, '_phys_filter_memo', None) and _bump_phys_memo(), change_page(1))).props('flat outline color=white')
+                    ui.button(icon='chevron_right', on_click=lambda: (_bump_phys_memo_if(), _spawn(change_page(1)))).props('flat outline color=white')
 
             scroll_id = 'dupes_scroll_area'
             with ui.column().classes('w-full flex-1 overflow-y-auto p-4 relative').props(f'id="{scroll_id}"'):
@@ -6825,10 +6960,15 @@ async def index_page():
                                 fast_render()
 
                         async def fast_notify(msg):
-                            # js_events task: no slot stack -> client.run_javascript
+                            # js_events task: no slot stack -> page client, and
+                            # NEVER awaited inline (a deferred AwaitableResponse
+                            # raises 'must be awaited immediately'); _spawn
+                            # schedules the JS send as a background task.
                             try:
-                                cli = getattr(state, 'page_client', None) or context.client
-                                await cli.run_javascript('window.dupeNotify && window.dupeNotify(' + json.dumps(str(msg)) + ');')
+                                cli = getattr(state, 'page_client', None)
+                                if cli is not None:
+                                    _spawn(cli.run_javascript(
+                                        'window.dupeNotify && window.dupeNotify(' + json.dumps(str(msg)) + ');'))
                             except Exception:
                                 pass
 
@@ -6917,7 +7057,7 @@ async def index_page():
                                         
                                         with ui.column().classes('w-[200px] shrink-0 relative bg-gray-900 rounded overflow-hidden border border-gray-700 hover:border-orange-500 transition-colors'):
                                             with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                                ui.checkbox().bind_value(state.sel_dupes, path).on('click', lambda e, i=local_index, p=path, paths=group: handle_shift_click(e, i, p, 'dupes', paths),['shiftKey'])
+                                                ui.checkbox().bind_value(state.sel_dupes, path).on('click', lambda e, i=local_index, p=path, paths=group: _dupes_shift_click(e, i, p, 'dupes', paths),['shiftKey'])
                                             
                                             if path.lower().endswith(SUPPORTED_VIDEOS):
                                                 ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -6967,9 +7107,9 @@ async def index_page():
                                         await update_view()
 
                                     with ui.row().classes('w-full justify-center items-center gap-4 py-2 border-t border-gray-700 mt-2'):
-                                        ui.button(icon='chevron_left', on_click=lambda: (getattr(state, '_phys_filter_memo', None) and _bump_phys_memo(), asyncio.create_task(change_inner_page(-1)))).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_left', on_click=lambda: (_bump_phys_memo_if(), _spawn(change_inner_page(-1)))).props('flat outline color=orange size=sm')
                                         ui.label(f'Под-страница {inner_page["val"]} из {tot_inner_pages}').classes('text-gray-400 text-xs font-bold')
-                                        ui.button(icon='chevron_right', on_click=lambda: (getattr(state, '_phys_filter_memo', None) and _bump_phys_memo(), asyncio.create_task(change_inner_page(1)))).props('flat outline color=orange size=sm')
+                                        ui.button(icon='chevron_right', on_click=lambda: (_bump_phys_memo_if(), _spawn(change_inner_page(1)))).props('flat outline color=orange size=sm')
 
                         await update_view() # Первичная отрисовка при создании
 
@@ -6982,7 +7122,7 @@ async def index_page():
                 state.dupes_rendered_sel = {p: bool(state.sel_dupes.get(p, False))
                                             for g in state.dupes_page_groups for p in g}
 
-            ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=orange-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+            ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=orange-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
 
     # --- ОСНОВНАЯ РАБОЧАЯ ОБЛАСТЬ ---
     with ui.tab_panels(tabs).bind_value(state, 'current_tab').classes('w-full bg-[#121212] p-0'):
@@ -6997,7 +7137,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         inp_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('inp_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(inp_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(inp_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(inp_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш этих папок')
                     
                     inp_query = ui.input('Запрос или путь', value=cfg.get('inp_query', '')).classes('w-full')
@@ -7129,7 +7269,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         rate_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('rate_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(rate_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(rate_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(rate_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш этих папок')
 
                     with ui.row().classes('w-full gap-2'):
@@ -7239,7 +7379,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         nsfw_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('nsfw_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(nsfw_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(nsfw_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(nsfw_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш этих папок')
 
                     with ui.row().classes('w-full gap-2'):
@@ -7328,12 +7468,12 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         face_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('face_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(face_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(face_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(face_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш этих папок')
 
                     with ui.row().classes('w-full items-center gap-1 flex-nowrap mt-2'):
                         ref_img = ui.input('Фото с лицом (Референс)', value=cfg.get('ref_img', '')).classes('flex-grow')
-                        ui.button(icon='image', on_click=lambda: select_file(ref_img)).props('flat round dense')
+                        ui.button(icon='image', on_click=lambda: _spawn(select_file(ref_img))).props('flat round dense')
                         
                     with ui.row().classes('w-full gap-2 mt-2'):
                         chk_img_face = ui.checkbox('Картинки', value=cfg.get('chk_img_face', True))
@@ -7410,7 +7550,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         tags_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('tags_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(tags_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(tags_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(tags_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш этих папок')
 
                     with ui.row().classes('w-full gap-2'):
@@ -7698,7 +7838,7 @@ async def index_page():
                 
                 with ui.row().classes('w-full items-center gap-2 mt-2'):
                     cache_dir = ui.input('Папка для индексации', value=cfg.get('cache_dir', '')).classes('flex-grow')
-                    ui.button(icon='folder', on_click=lambda: select_folder(cache_dir)).props('flat round dense')
+                    ui.button(icon='folder', on_click=lambda: _spawn(select_folder(cache_dir))).props('flat round dense')
                     ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache(cache_dir.value)).props('flat round dense text-color=red').tooltip('Очистить индекс файлов папки')
                 
                 with ui.row().classes('w-full gap-2 border-b border-gray-800 pb-4'):
@@ -7907,7 +8047,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         dupes_dir = ui.textarea('Папки (каждая с новой строки)', value=cfg.get('dupes_dir', '')).classes('flex-grow').props('rows=3')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(dupes_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(dupes_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(dupes_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш')
                     
                     saved_dupes_mode = cfg.get('dupes_mode', 'Точные (Быстрый Хеш)')
@@ -8121,7 +8261,7 @@ async def index_page():
                     with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
                         cluster_dir = ui.textarea('Папки (с новой строки)', value=cfg.get('cluster_dir', '')).classes('flex-grow').props('rows=2')
                         with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: select_folder_multi(cluster_dir)).props('flat round dense').tooltip('Добавить папку')
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(cluster_dir))).props('flat round dense').tooltip('Добавить папку')
                             ui.button(icon='delete_sweep', on_click=lambda: clear_folder_cache_multi(cluster_dir.value)).props('flat round dense text-color=red').tooltip('Очистить кэш')
                     
                     cluster_algo = ui.select(['K-Means', 'DBSCAN'], value=cfg.get('cluster_algo', 'K-Means'), label='Алгоритм (K-Means - кол-во папок, DBSCAN - авто)').classes('w-full mt-2 font-bold')
@@ -8310,9 +8450,9 @@ async def index_page():
                                 ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: set_all('cluster', False), once=True)).props('outline color=white dense')
                                 ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters_cluster', not getattr(state, 'show_phys_filters_cluster', False)), cluster_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
                             with ui.row().classes('gap-2 items-center'):
-                                ui.button('Копировать по папкам ✔', icon='content_copy', on_click=lambda: execute_cluster_action('copy')).props('color=purple-800 text-white font-bold dense')
-                                ui.button('Переместить по папкам ✔', icon='drive_file_move', on_click=lambda: execute_cluster_action('move')).props('color=purple-600 text-white font-bold dense')
-                                ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: delete_items([p for p, c in state.sel_cluster.items() if c], 'cluster')).props('color=red-10 text-white dense')
+                                ui.button('Копировать по папкам ✔', icon='content_copy', on_click=lambda: _spawn(execute_cluster_action('copy'))).props('color=purple-800 text-white font-bold dense')
+                                ui.button('Переместить по папкам ✔', icon='drive_file_move', on_click=lambda: _spawn(execute_cluster_action('move'))).props('color=purple-600 text-white font-bold dense')
+                                ui.button('УДАЛИТЬ ✔', icon='delete_forever', on_click=lambda: _spawn(delete_items([p for p, c in state.sel_cluster.items() if c], 'cluster'))).props('color=red-10 text-white dense')
                         
                         if getattr(state, 'show_phys_filters_cluster', False):
                             with ui.row().classes('w-full bg-gray-800/50 p-2 rounded-lg mb-2 items-end gap-4 border border-gray-700'):
@@ -8404,7 +8544,7 @@ async def index_page():
                                                 
                                                 with ui.column().classes('w-[200px] shrink-0 relative bg-gray-900 rounded overflow-hidden border border-gray-700 hover:border-purple-500 transition-colors'):
                                                     with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
-                                                        ui.checkbox().bind_value(state.sel_cluster, path).on('click', lambda e, i=local_index, p=path, pts=paths: handle_shift_click(e, i, p, 'cluster', pts),['shiftKey'])
+                                                        ui.checkbox().bind_value(state.sel_cluster, path).on('click', lambda e, i=local_index, p=path, pts=paths: _dupes_shift_click(e, i, p, 'cluster', pts),['shiftKey'])
                                                     
                                                     if path.lower().endswith(SUPPORTED_VIDEOS):
                                                         ui.label('▶ ВИДЕО').classes('absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none shadow')
@@ -8413,7 +8553,7 @@ async def index_page():
                                                         ui.menu_item('Скопировать путь', on_click=lambda p=path: ui.clipboard.write(p))
                                                         ui.menu_item('Открыть папку', on_click=lambda p=path: reveal_file_native(p))
                                                         ui.separator()
-                                                        ui.menu_item('Удалить файл', on_click=lambda p=path: delete_items([p], 'cluster')).classes('text-red-400')
+                                                        ui.menu_item('Удалить файл', on_click=lambda p=path: _spawn(delete_items([p], 'cluster'))).classes('text-red-400')
 
                                                     ui.image(f"/thumb/{safe_path}").classes('w-full h-[150px] object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"').on('click', lambda e, idx=local_index, pts=paths: open_media(idx, pts))
                                                     
@@ -8449,7 +8589,7 @@ async def index_page():
                             # Без паузы event-loop блокируется и websocket отстегивается
                             await asyncio.sleep(0)
 
-                    ui.button(icon='keyboard_arrow_up', on_click=lambda: ui.run_javascript(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=purple-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+                    ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=purple-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
             
             with ui.column().classes('flex-1 w-0 bg-gray-900 rounded-xl border border-gray-800 overflow-hidden h-full relative p-0'):
                 await cluster_gallery_ui()
