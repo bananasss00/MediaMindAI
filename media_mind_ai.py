@@ -41,6 +41,7 @@ except ImportError:
 import argparse
 import sys
 import asyncio
+import inspect
 import gc
 import time
 import json
@@ -4718,6 +4719,11 @@ def copy_image_to_clipboard(path):
 FAST_DUPES_PAGE = 150  # Лимит карточек в группе при развороте (>150 — постранично)
 
 FAST_DUPES_CSS = """<style>
+.dupe-ctx-root{position:fixed;z-index:9999;display:none;background:#1f2937;border:1px solid #374151;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.55);padding:4px 0;min-width:230px;font-size:14px;color:#e5e7eb}
+.dupe-ctx-item{display:block;padding:8px 16px;cursor:pointer;white-space:nowrap}
+.dupe-ctx-item:hover{background:rgba(249,115,22,.18)}
+.dupe-ctx-sep{height:1px;background:#374151;margin:4px 0}
+.dupe-ctx-danger{color:#f87171}
 .dupe-strip{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;width:100%}
 .dupe-card{width:200px;flex-shrink:0;position:relative;background:#111827;border:1px solid #374151;border-radius:.25rem;overflow:hidden;transition:border-color .2s}
 .dupe-card:hover{border-color:#f97316}
@@ -4736,22 +4742,62 @@ FAST_DUPES_CSS = """<style>
 .dupe-pager-label{color:#9ca3af;font-size:12px;font-weight:700}
 </style>"""
 
+# Shared context menu markup, built ONCE in the page body (plain DOM, no Vue):
+# position:fixed at the cursor, closes on click-away/Escape (handlers in head JS).
+FAST_DUPES_CTX_HTML = ('<div id="dupe-ctx-menu" class="dupe-ctx-root">'
+                       '<span class="dupe-ctx-item" data-action="copy_path">Скопировать путь</span>'
+                       '<span class="dupe-ctx-item" data-action="copy_image">Копировать картинку</span>'
+                       '<span class="dupe-ctx-item" data-action="reveal">Открыть папку</span>'
+                       '<div class="dupe-ctx-sep"></div>'
+                       '<span class="dupe-ctx-item dupe-ctx-danger" data-action="delete">Удалить файл (В корзину)</span>'
+                       '</div>')
+
 # Delegated listeners live in a module-level script (registered via
 # ui.add_head_html): they bind once per strip when it mounts and never re-run,
 # so repeated group re-renders don't stack duplicate listeners.
 FAST_DUPES_JS = """<script>
+// NiceGUI client helper: emitEvent(name, ...) emits to element 0 (page body);
+// js_events listeners on the shared bridge element receive the payload as
+// their single argument (window.emit only exists inside per-element handlers).
+window.dupeEvent = function(kind, gid, path, shift){
+  emitEvent('dupeEvent', {kind: kind, gid: gid, path: path, shift: shift});
+};
 window.dupeSoftRender = function(gids){
-  window.__dupeSoft && window.__dupeSoft(JSON.stringify(gids));
+  emitEvent('dupeSoftRender', gids);
 };
 window.dupePager = function(gid, act){
-  window.__dupePager && window.__dupePager(JSON.stringify({gid: gid, act: act}));
+  emitEvent('dupePager', {gid: gid, act: act});
 };
 window.dupeNotify = function(msg){
-  window.__dupeNotify && window.__dupeNotify(String(msg));
+  emitEvent('dupeNotify', String(msg));
 };
 window.dupeCtx = function(gid, p, x, y){
-  window.__dupeCtx && window.__dupeCtx(JSON.stringify({gid: gid, path: p, clientX: x, clientY: y, x: x, y: y}));
+  emitEvent('dupeCtx', {gid: gid, path: p, clientX: x, clientY: y});
 };
+// --- Shared client-side context menu (built once in page body HTML) ---
+window.dupeCtxHide = function(){
+  var m = document.getElementById('dupe-ctx-menu');
+  if (m){ m.style.display = 'none'; m._path = null; }
+};
+window.dupeCtxShowAt = function(x, y, path){
+  var m = document.getElementById('dupe-ctx-menu');
+  if (!m) return false;
+  m._path = path;
+  m.style.display = 'block';
+  m.style.left = '0px'; m.style.top = '0px';  // сброс для замера
+  var w = m.offsetWidth, h = m.offsetHeight;
+  var px = x + w > window.innerWidth ? Math.max(0, window.innerWidth - w - 4) : x;
+  var py = y + h > window.innerHeight ? Math.max(0, window.innerHeight - h - 4) : y;
+  m.style.left = px + 'px'; m.style.top = py + 'px';
+  return true;
+};
+document.addEventListener('mousedown', function(e){
+  var m = document.getElementById('dupe-ctx-menu');
+  if (m && m.style.display !== 'none' && !m.contains(e.target)) window.dupeCtxHide();
+}, true);
+document.addEventListener('keydown', function(e){
+  if (e.key === 'Escape') window.dupeCtxHide();
+});
 window.dupeInitStrip = function(el){
   if (!el || el._dupeBound) return;
   el._dupeBound = true;
@@ -4779,7 +4825,10 @@ window.dupeInitStrip = function(el){
     var card = e.target.closest ? e.target.closest('.dupe-card') : null;
     if (!card) return;
     e.preventDefault();
-    window.dupeCtx(gid, card.getAttribute('data-path'), e.clientX, e.clientY);
+    var p = card.getAttribute('data-path');
+    // Client-side menu first (position:fixed at cursor); server fallback otherwise
+    if (!window.dupeCtxShowAt(e.clientX, e.clientY, p))
+      window.dupeCtx(gid, p, e.clientX, e.clientY);
   });
 };
 // ui.html strips mount asynchronously (component mount vs socket roundtrip):
@@ -4792,6 +4841,15 @@ document.addEventListener('mouseover', function(e){
 // Fallback for strips that appear already under the pointer after a re-render.
 window.addEventListener('load', function(){
   document.querySelectorAll('.dupe-strip').forEach(function(s){ window.dupeInitStrip(s); });
+});
+// Menu item clicks: action + target path go to the server via js_events.
+document.addEventListener('click', function(e){
+  var b = e.target && e.target.closest ? e.target.closest('#dupe-ctx-menu .dupe-ctx-item') : null;
+  if (!b) return;
+  var m = document.getElementById('dupe-ctx-menu');
+  var path = (m && m._path) || b.getAttribute('data-path') || '';
+  emitEvent('dupeCtxAction', {action: b.getAttribute('data-action'), path: path});
+  window.dupeCtxHide();
 });
 </script>"""
 
@@ -4809,8 +4867,15 @@ async def _fast_dupes_event(gid_str, kind, path, shift):
     elif kind == 'folder':
         reveal_file_native(path)
     elif kind == 'open':
-        # open_media lives inside the page closure (index_page)
-        await ui.run_javascript('window.__dupeOpen && window.__dupeOpen(' + json.dumps(str(path)) + ');')
+        # open_media lives inside the page closure (index_page). The client-side
+        # hook is registered ONCE (first call) and awaited; later calls fire
+        # JavaScript without awaiting: awaiting ui.run_javascript inside a
+        # js_events callback can deadlock the event loop (the response future
+        # is resolved by NiceGUI's background receive task, not inline).
+        if not getattr(state, '_dupe_open_hook_ready', False):
+            state._dupe_open_hook_ready = True
+            await ui.run_javascript('window.__dupeOpen=function(p){emitEvent("dupeOpen",p);};')
+        ui.run_javascript('window.__dupeOpen && window.__dupeOpen(' + json.dumps(str(path)) + ');')
 
 # ==========================================
 # 5. ВЕРСТКА И ИНТЕРФЕЙС NICEGUI
@@ -4824,6 +4889,9 @@ async def index_page():
     state.groups_per_page = int(cfg.get('groups_per_page', 5))
     # Renderer switch for the dupes tab (default fast; old renderer = fallback)
     state.fast_group_cards = bool(cfg.get('fast_group_cards', True))
+    # ROUND2 TEMPORARY runtime evidence: prove which renderer the user's
+    # browser session actually takes (config.json may pin fast_group_cards=false).
+    print(f"[DUPES-SELFTEST] page render, fast_group_cards={state.fast_group_cards}", file=sys.stderr, flush=True)
 
     # Shared JS->server bridge for every fast dupes strip on the page:
     # one js_events endpoint + soft-render/pager hooks, never per-card elements.
@@ -4833,11 +4901,29 @@ async def index_page():
     # NOTE: element stays VISIBLE (display:none would make NiceGUI drop incoming
     # socket events: ignores_events_when_hidden), just zero-size and inert.
     state.dupes_event_bridge = ui.element('div').classes('w-0 h-0 p-0 m-0 overflow-hidden pointer-events-none')
+
+    async def _await_refreshable(awaitable):
+        # Await an async refreshable's render to completion (ui.refreshable.refresh()
+        # returns an AwaitableResponse wrapping the gather of the coroutine).
+        if inspect.isawaitable(awaitable):
+            await awaitable
+
+    def _refresh_dupes_gallery_sync():
+        # Fire-and-forget path (sync callbacks): safe because dupes_gallery_ui is
+        # an async refreshable — NiceGUI wraps its re-render in a background task.
+        dupes_gallery_ui.refresh()
+
+    def _refresh_dupes_gallery():
+        # Async refreshable: must be awaited, otherwise the re-render coroutine
+        # runs detached in a background task and its exceptions are swallowed.
+        return dupes_gallery_ui.refresh()
+
     def _dupe_event_cb(payload):
         asyncio.create_task(_fast_dupes_event(
             payload.get('gid'), payload.get('kind'), payload.get('path'), bool(payload.get('shift'))))
     state.dupes_event_bridge._dupe_event_cb = _dupe_event_cb
-    state.dupes_event_bridge.on('dupeEvent', lambda e: _dupe_event_cb(e.args), ['detail'])
+    state.dupes_event_bridge.on('dupeEvent', lambda e: _dupe_event_cb(
+        e.args if isinstance(e.args, dict) else (e.args or {}).get('detail', {})), ['detail'])
     def _dupe_soft_cb(arg):
         try:
             gids = arg if isinstance(arg, list) else json.loads(arg)
@@ -4845,13 +4931,18 @@ async def index_page():
             return
         if not isinstance(gids, list):
             return
+        # Only the JS roundtrip lives in a task: it must never block the event
+        # loop (ui.run_javascript awaits client.connected() and would hang while
+        # page rendering is still in progress). The server-side work below runs
+        # inline — immediate re-render, no websocket ping timeouts.
+        gids = [int(g) for g in gids]
         asyncio.create_task(ui.run_javascript(
-            'window.dupeSoftRender && window.dupeSoftRender(' + json.dumps([int(g) for g in gids]) + ');'))
+            'window.dupeSoftRender && window.dupeSoftRender(' + json.dumps(gids) + ');'))
+        return dupes_soft_render(gids)
     state.dupes_event_bridge._dupe_soft_cb = _dupe_soft_cb
     state.dupes_event_bridge.on(
         'dupeSoftRender',
-        lambda e: (_dupe_soft_cb(e.args), dupes_soft_render(
-            [int(g) for g in (e.args if isinstance(e.args, list) else json.loads(e.args))])),
+        lambda e: _dupe_soft_cb(e.args),
         ['detail'],
     )
     def _dupe_pager_cb(arg):
@@ -4883,30 +4974,54 @@ async def index_page():
         ui.add_head_html(FAST_DUPES_JS)
         state._fast_dupes_css_done = True
 
-    # ONE shared context menu for the whole dupes tab (both renderers): a
-    # parentless QMenu with target=null; NiceGUI strips 'touch-position' from
-    # ui.menu props, so anchoring at the cursor is done by calling the client
-    # show(pos) method with right-click coordinates. 'fit' keeps it inside the
-    # viewport; max-height lifted via CSS so no item needs inner scrolling.
+    # ONE shared context menu for the whole dupes tab (both renderers): a plain
+    # client-side div built once in the page, position:fixed at the right-click
+    # coordinates. A Quasar QMenu here was pinned to its Vue parent (top-left)
+    # and leaked open onto right-clicks of unrelated header inputs; this menu
+    # opens ONLY from card right-clicks and closes on click-away/Escape.
+    dupe_ctx_html = ui.html(FAST_DUPES_CTX_HTML, sanitize=False)
+    # Zero-size inert wrapper (the menu itself stays visible: NiceGUI drops
+    # socket events for display:none elements); position:fixed escapes it.
+    dupe_ctx_html.classes('w-0 h-0 p-0 m-0 overflow-hidden pointer-events-none')
+    def _dupe_ctx_action_cb(payload):
+        try:
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+        except Exception:
+            return
+        action, path = payload.get('action', ''), payload.get('path', '')
+        if not path:
+            return
+        state.dupe_ctx_path = path
+        if action == 'copy_path':
+            ui.clipboard.write(path)
+        elif action == 'copy_image':
+            copy_image_to_clipboard(path)
+        elif action == 'reveal':
+            reveal_file_native(path)
+        elif action == 'delete':
+            asyncio.create_task(delete_items([path], 'dupes'))
+    state.dupes_event_bridge._dupe_ctx_action_cb = _dupe_ctx_action_cb
+    state.dupes_event_bridge.on('dupeCtxAction', lambda e: _dupe_ctx_action_cb(e.args), ['detail'])
+    # Fallback for the OLD fallback renderer (NiceGUI anchors): server-side menu
+    # kept as a hidden element, positioned at the cursor via run_method('show').
     with ui.menu().props('target=null fit auto-close').classes('dupe-ctx-menu') as dupe_ctx_menu:
         ui.menu_item('Скопировать путь', on_click=lambda: ui.clipboard.write(getattr(state, 'dupe_ctx_path', '')))
         ui.menu_item('Копировать картинку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and copy_image_to_clipboard(p))
         ui.menu_item('Открыть папку', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and reveal_file_native(p))
         ui.separator()
         ui.menu_item('Удалить файл (В корзину)', on_click=lambda: (p := getattr(state, 'dupe_ctx_path', '')) and delete_items([p], 'dupes')).classes('text-red-400')
+    dupe_ctx_menu.set_visibility(False)
 
     # JS->server hooks that need page-closure objects (media player, context menu):
     # the shared bridge relays window.dupeEvent payloads to dupeOpen / dupeCtx.
     def _open_dupe_ctx_menu(pos):
-        # Anchor the cursor-positioned menu at the right-click point: QMenu's
-        # 'pos' prop is only honored on the show() method call (client-side).
+        # Old-path fallback menu anchor: QMenu honors 'pos' only via show().
         try:
             x, y = int(pos.get('clientX', 0)), int(pos.get('clientY', 0))
         except (TypeError, ValueError, AttributeError):
             x = y = 0
         dupe_ctx_menu.run_method('show', [{"x": x, "y": y, "top": y, "left": x}])
     state.dupe_ctx_open = _open_dupe_ctx_menu
-    state.dupes_event_bridge._dupe_ctx_cb = lambda p: (setattr(state, 'dupe_ctx_path', p), dupe_ctx_menu.open())
     def _dupe_open_dispatch(p):
         gid = 0
         for gi, g in enumerate(state.dupes_page_groups):
@@ -4915,14 +5030,6 @@ async def index_page():
                 break
         open_media(dupes_strip_index_of(p), dupes_visible_paths(gid))
     state.dupes_event_bridge._dupe_open_cb = _dupe_open_dispatch
-    def _dupe_ctx_dispatch(arg):
-        try:
-            payload = arg if isinstance(arg, dict) else json.loads(arg)
-        except Exception:
-            return
-        state.dupes_event_bridge._dupe_ctx_cb(payload.get('path', ''))
-        _open_dupe_ctx_menu(payload)
-    state.dupes_event_bridge.on('dupeCtx', lambda e: _dupe_ctx_dispatch(e.args), ['detail'])
 
     def cancel_all_tasks():
         if state.is_processing:
@@ -5092,7 +5199,7 @@ async def index_page():
                     ui.button('Очистить миниатюры', on_click=cleanup_thumbnails).props('outline color=gray').classes('flex-grow')
                     ui.button('Сбросить индекс папок', on_click=cleanup_file_index).props('outline color=gray').classes('flex-grow')
 
-            def save_global_settings():
+            async def save_global_settings():
                 state.grid_columns = int(state.grid_columns)
                 state.groups_per_page = int(state.groups_per_page)
                 save_config({
@@ -5107,7 +5214,7 @@ async def index_page():
                 nsfw_gallery_ui.refresh()
                 face_gallery_ui.refresh()
                 tags_gallery_ui.refresh()
-                dupes_gallery_ui.refresh()
+                await _await_refreshable(_refresh_dupes_gallery())
                 cluster_gallery_ui.refresh()
                 global_settings_dialog.close()
                 
@@ -5775,7 +5882,7 @@ async def index_page():
             for g in state.dupes_results:
                 for p in g["paths"]: state.sel_dupes[p] = value
             if not dupes_soft_render(range(len(state.dupes_page_groups))):
-                dupes_gallery_ui.refresh()
+                await _await_refreshable(_refresh_dupes_gallery())
             return 
         if tab == 'cluster':
             for c in state.cluster_results:
@@ -6364,7 +6471,7 @@ async def index_page():
         updates = await run.io_bound(task)
         state.sel_dupes.update(updates)
         if not dupes_soft_render(range(len(state.dupes_page_groups))):
-            dupes_gallery_ui.refresh()
+            await _await_refreshable(_refresh_dupes_gallery())
         ui.notify("Худшие дубликаты (включая скрытые) помечены на удаление!", type="positive", color="green")
 
     @ui.refreshable
@@ -6395,9 +6502,9 @@ async def index_page():
         total_pages = max(1, (len(filtered_dupes) + GROUPS_PER_PAGE - 1) // GROUPS_PER_PAGE)
         if getattr(state, 'dupes_page', 1) > total_pages: state.dupes_page = 1
         
-        def change_page(d):
+        async def change_page(d):
             state.dupes_page = max(1, min(total_pages, getattr(state, 'dupes_page', 1) + d))
-            dupes_gallery_ui.refresh()
+            await _await_refreshable(_refresh_dupes_gallery())
 
         with ui.column().classes('w-full h-full flex flex-col p-0 m-0 gap-0 relative'):
             with ui.column().classes('w-full shrink-0 bg-gray-900 p-4 pb-2 border-b border-gray-800 z-20 gap-0 shadow-md'):
@@ -6406,7 +6513,7 @@ async def index_page():
                         ui.button('АВТО-ВЫБОР ХУДШИХ', icon='auto_awesome', on_click=auto_select_worst_dupes).props('color=orange text-black font-bold dense')
                         ui.button('Выбрать всё', on_click=lambda: ui.timer(0, lambda: set_all('dupes', True), once=True)).props('outline color=white dense')
                         ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: set_all('dupes', False), once=True)).props('outline color=white dense')
-                        ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters_dupes', not getattr(state, 'show_phys_filters_dupes', False)), dupes_gallery_ui.refresh())).props('flat color=gray dense').tooltip('Доп. фильтры')
+                        ui.button(icon='filter_alt', on_click=lambda: (setattr(state, 'show_phys_filters_dupes', not getattr(state, 'show_phys_filters_dupes', False)), _refresh_dupes_gallery_sync())).props('flat color=gray dense').tooltip('Доп. фильтры')
                     with ui.row().classes('gap-2 items-center'):
                         ui.button('Копировать по группам ✔', icon='content_copy', on_click=lambda: execute_dupes_action('copy')).props('color=orange-800 text-white font-bold dense')
                         ui.button('Переместить по группам ✔', icon='drive_file_move', on_click=lambda: execute_dupes_action('move')).props('color=orange-600 text-white font-bold dense')
@@ -6428,7 +6535,7 @@ async def index_page():
                             ui.label('Ориентация:').classes('text-xs text-gray-400')
                             ui.select(['Любая', 'Горизонтальная', 'Вертикальная', 'Квадрат'], value='Любая').bind_value(state, 'filter_orientation').classes('w-full')
                         # Filter params changed: drop the memo so fresh values take effect
-                        ui.button('Применить', on_click=lambda: (_bump_phys_memo(), dupes_gallery_ui.refresh())).props('outline color=orange-800').classes('h-[40px]')
+                        ui.button('Применить', on_click=lambda: (_bump_phys_memo(), _refresh_dupes_gallery_sync())).props('outline color=orange-800').classes('h-[40px]')
 
                 with ui.row().classes('w-full justify-center my-0 items-center gap-4'):
                     ui.button(icon='chevron_left', on_click=lambda: (state._phys_filter_memo and _bump_phys_memo(), change_page(-1))).props('flat outline color=white')
@@ -6573,7 +6680,7 @@ async def index_page():
                                     ui.button('Снять', on_click=lambda: asyncio.create_task(fast_on_group_action(False))).props('outline size=sm color=red')
                                     ui.button('Инверт.', on_click=lambda: asyncio.create_task(fast_on_group_action(None))).props('outline size=sm color=blue').tooltip('Инвертировать выделение')
 
-                                    btn_fast_toggle = ui.button('Развернуть', props='size=sm color=gray')
+                                    btn_fast_toggle = ui.button('Развернуть').props('size=sm color=gray')
                                     if len(group) <= FAST_DUPES_PAGE:
                                         btn_fast_toggle.set_visibility(False)
 
@@ -6764,7 +6871,7 @@ async def index_page():
                             min_score = ui.number('Мин Score', value=cfg.get('min_score', 0.25), format='%.2f', step=0.05).classes('w-[45%]')
                         sage_cb = ui.checkbox('SageAttention (быстрее, немного меняет эмбеддинги)', value=cfg.get('sage_attention', False)) \
                             .props('dense').classes('text-xs text-gray-400 px-2 pb-2')
-                        def _toggle_sage(e):
+                        async def _toggle_sage(e):
                             save_config({'sage_attention': e.value})
                             if e.value: apply_sage_attention()
                             else: restore_sdpa()
@@ -7733,7 +7840,7 @@ async def index_page():
                             # Оставляем группу, только если в ней все еще есть с чем сравнивать (больше 1 файла)
                             if len(new_g) > 1: new_dupes.append({"name": g["name"], "paths": new_g})
                         state.dupes_results = new_dupes
-                        dupes_gallery_ui.refresh()
+                        await _await_refreshable(_refresh_dupes_gallery())
 
                 async def run_dupes_action():
                     save_config({
@@ -7778,7 +7885,10 @@ async def index_page():
                             state.is_processing = False
 
                     await run.io_bound(bg_task)
-                    dupes_gallery_ui.refresh()
+                    # Await the async re-render: a fire-and-forget refresh of an
+                    # ASYNC refreshable detaches the coroutine and swallows its
+                    # exceptions — that is how the dupes tab ended up blank.
+                    await _await_refreshable(_refresh_dupes_gallery())
                     btn_dupes.enable()
                     state.status_text = "Готово!"
                     
@@ -7786,7 +7896,63 @@ async def index_page():
                     btn_dupes = ui.button('👯 Найти Дубликаты', on_click=run_dupes_action).classes('w-full bg-orange-700 hover:bg-orange-600 font-bold text-lg')
 
             with ui.column().classes('flex-1 w-0 bg-gray-900 rounded-xl border border-gray-800 overflow-hidden h-full relative p-0'):
+                # ROUND2 SELF-TEST: proves the fast strip render path at runtime
+                # (page load, no results => empty branch; then synthetic groups
+                # => full card pipeline). TEMPORARY — remove after verification.
+                import sys as _sys, time as _time, asyncio as _aio
                 await dupes_gallery_ui()
+                if state.fast_group_cards:
+                    try:
+                        _c1 = list(state.dupes_strips.keys())
+                        print('[DUPES-SELFTEST] empty-render strips:', _c1 or 'none (empty branch OK)', file=_sys.stderr, flush=True)
+                        _t0 = _time.perf_counter()
+                        # ROUND2: exercise the REAL search-completion pipeline —
+                        # results populated, then fire-and-forget .refresh() of
+                        # the async refreshable exactly as run_dupes_action does.
+                        state.dupes_results = [{"name": "SelfTest_A", "paths": ["S:/__selftest/a1.jpg", "S:/__selftest/a2.jpg"]},
+                                               {"name": "SelfTest_B", "paths": ["S:/__selftest/b1.jpg", "S:/__selftest/b2.jpg"]}]
+                        state.sel_dupes.update({p: False for g in state.dupes_results for p in g["paths"]})
+                        dupes_gallery_ui.refresh()
+                        await _aio.sleep(0.2)  # let NiceGUI's background refresh task run
+                        _ids = sorted(state.dupes_strips.keys())
+                        # Reach the strip's ui.html element through the render closure
+                        _strip_el = None
+                        for _gi, _s in state.dupes_strips.items():
+                            _dbg_cells = []
+                            for _freev in _s['render'].__closure__ or ():
+                                try:
+                                    _cc = _freev.cell_contents
+                                except ValueError:
+                                    continue
+                                _dbg_cells.append(f'{type(_cc).__name__}:{getattr(_cc, "__name__", getattr(_cc, "tag", "?"))}')
+                                if type(_cc).__name__ == 'Html':
+                                    _strip_el = _cc
+                            if _strip_el is None:
+                                print('[DUPES-SELFTEST] closure cells of render:', _dbg_cells, file=_sys.stderr, flush=True)
+                            if _strip_el is not None:
+                                break
+                        _inner0 = (dict(_strip_el._props).get('innerHTML', '') if _strip_el is not None else '')
+                        print('[DUPES-SELFTEST] strip ids:', _ids,
+                              '| img tags in group1 HTML:', _inner0.count('<img'),
+                              '| checkbox tags:', _inner0.count('<input type="checkbox"'),
+                              '| sanitize prop:', dict(_strip_el._props).get('sanitize', '?') if _strip_el is not None else '?',
+                              file=_sys.stderr, flush=True)
+                        assert len(_ids) == 2 and _inner0.count('<img') >= 1, 'fast strips did not render'
+                        state.dupes_results = []
+                        state.sel_dupes.clear()
+                        await _await_refreshable(_refresh_dupes_gallery())
+                        print('[DUPES-SELFTEST] fast path OK in %.3fs' % (_time.perf_counter() - _t0), file=_sys.stderr, flush=True)
+                    except Exception as _e:
+                        import traceback as _tb
+                        print('[DUPES-SELFTEST] FAST PATH FAILED:', repr(_e), file=_sys.stderr, flush=True)
+                        _tb.print_exc(file=__import__('sys').stderr)
+                        state.fast_group_cards = False
+                        state.dupes_results = []
+                        try:
+                            await _await_refreshable(_refresh_dupes_gallery())
+                        except Exception:
+                            pass
+                        print('[DUPES-SELFTEST] fell back to OLD renderer for this session', file=_sys.stderr, flush=True)
 
         # ВКЛАДКА: AI КЛАСТЕРИЗАЦИЯ
         with ui.tab_panel(tab_cluster).classes('w-full h-[calc(100vh-115px)] p-4 flex flex-row flex-nowrap items-stretch gap-4'):
