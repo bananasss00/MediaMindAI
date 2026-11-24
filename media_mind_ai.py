@@ -4542,21 +4542,29 @@ def dupes_soft_render(gids):
 
 # ==========================================
 # БЫСТРАЯ ЛЕНТА ГРУППЫ (общая для вкладок «Дубликаты» и «AI Сортировка»)
-# Группа рендерится цельным HTML-блоком (один ui.html): 1 websocket-сообщение
-# на группу вместо десятков серверных элементов на карточку. События
+# Шапка группы — нативные NiceGUI-элементы (тот же стиль, что у классического
+# рендера), лента миниатюр — цельный HTML-блок (один ui.html): 1 websocket-
+# сообщение на группу вместо десятков серверных элементов на карточку.
+# События ленты (чекбоксы/открытие/папка/пагинация/контекстное меню/чип «ещё N»)
 # делегируются на уровне документа (см. FAST_DUPES_JS) и приходят в ui.on
-# обработчики страницы; всё состояние группы живёт в её замыкании.
+# обработчики страницы; состояние группы живёт в её замыкании.
 # ==========================================
 def fast_render_group_card(tab, group_idx, group_obj, info_map, *,
                            collapsed_cap, page_size, start_expanded=True):
-    """Render one group as a single raw-HTML strip card and register it in the
-    tab's strip registry. Must be called inside a NiceGUI slot context.
+    """Render one group as a NATIVE NiceGUI header + one raw-HTML thumbnail
+    strip and register it in the tab's strip registry. Must be called inside a
+    NiceGUI slot context.
 
     group_obj: {'name': str, 'paths': [..], 'ref': original results dict}
     info_map:  {path: (size_mb, w, h)} — batched per page (one SQL query).
     """
     strips, _page_groups, sel = _fast_registries(tab)
     group = group_obj["paths"]
+    # Акценты шапки совпадают с классическим рендером вкладки:
+    # «Дубликаты» — оранжевые, «AI Сортировка» — фиолетовые.
+    accent_txt = 'orange-400' if tab == 'dupes' else 'purple-400'
+    accent_btn = 'orange' if tab == 'dupes' else 'purple'
+    folder_ico = 'folder_copy' if tab == 'dupes' else 'folder'
 
     fast_state = {'expanded': start_expanded, 'page': 1}
 
@@ -4594,35 +4602,23 @@ def fast_render_group_card(tab, group_idx, group_obj, info_map, *,
 
     def fast_build_html():
         collapsed = not fast_state['expanded']
-        parts = ['<div class="dupe-strip" data-tab="' + tab + '" data-gid="' + str(group_idx) + '">']
-        # Шапка ПЕРЕД лентой миниатюр (та же ui.html-строка: заголовок
-        # гарантированно над картинками). Клик по шапке сворачивает/разворачивает.
-        parts.append(
-            '<div class="dupe-strip-header" data-gid="' + str(group_idx) + '"'
-            ' data-collapsed="' + ('1' if collapsed else '0') + '">'
-            '<div class="dupe-hdr-left">'
-            '<span class="dupe-chevron">\u25BC</span>'
-            '<span class="dupe-folder-ico">\U0001F4C2</span>'
-            '<input class="dupe-group-name-input" value="'
-            + _html.escape(group_obj["name"], quote=True) + '"'
-            ' data-gid="' + str(group_idx) + '" '
-            ' onchange="emitEvent(\'dupeGroupName\',{tab:\'' + tab + '\',gid:' + str(group_idx) + ',value:this.value});">'
-            '<span class="dupe-count-label">(Файлов: ' + str(len(group)) + ')</span>'
-            '</div>'
-            '<div class="dupe-hdr-right">'
-            '<button type="button" class="dupe-hdr-btn dupe-hdr-green" data-gact="all" data-gid="' + str(group_idx) + '">Выделить</button>'
-            '<button type="button" class="dupe-hdr-btn dupe-hdr-red" data-gact="none" data-gid="' + str(group_idx) + '">Снять</button>'
-            '<button type="button" class="dupe-hdr-btn dupe-hdr-blue" data-gact="invert" data-gid="' + str(group_idx) + '" title="Инвертировать выделение">Инверт.</button>'
-            '</div></div>')
+        parts = ['<div class="dupe-strip" data-tab="' + tab + '" data-gid="' + str(group_idx) + '"'
+                 ' data-collapsed="' + ('1' if collapsed else '0') + '">']
+        # Только лента миниатюр: шапка группы — нативные NiceGUI-элементы выше
+        # (стилизуется самим приложением, как в классическом рендере).
         parts.append('<div class="dupe-strip-cards">')
         if collapsed:
+            # СВЕРНУТО = ОДНА строка карточек с горизонтальной прокруткой
+            # (поведение классического рендера) + чип «ещё N» в её конце.
             for path in group[:collapsed_cap]:
                 parts.append(fast_card_html(path))
             hidden = len(group) - collapsed_cap
             if hidden > 0:
                 parts.append(
                     '<div class="dupe-more-card" data-gid="' + str(group_idx) + '" title="Развернуть группу">'
-                    '<span>+ ещё ' + str(hidden) + '</span><span>шт.</span></div>')
+                    '<i class="material-icons q-icon dupe-more-ico">more_horiz</i>'
+                    '<span class="dupe-more-label">+ ещё ' + str(hidden) + ' шт.</span>'
+                    '<span class="dupe-more-hint">Нажмите, чтобы развернуть</span></div>')
         else:
             for path in fast_visible_slice():
                 parts.append(fast_card_html(path))
@@ -4635,8 +4631,6 @@ def fast_render_group_card(tab, group_idx, group_obj, info_map, *,
                 '<button type="button" class="dupe-pager-btn" data-act="next" data-gid="' + str(group_idx) + '">›</button>'
                 '</div>')
         return ''.join(parts)
-
-    strip_el = ui.html(fast_build_html(), sanitize=False).classes('w-full')
 
     def fast_render():
         # Content swap on the existing ui.html element (auto-propagates to the
@@ -4677,18 +4671,54 @@ def fast_render_group_card(tab, group_idx, group_obj, info_map, *,
             group_obj["name"] = name
             group_obj["ref"].update({"name": name})
 
-    # Вся группа — одна ui.html-строка (шапка + лента):
-    # заголовок физически над картинками, 1 websocket-сообщение на группу,
-    # серверных элементов на карточки нет.
+    def fast_toggle():
+        # Нативная кнопка «Свернуть/Развернуть» в шапке (как в классическом
+        # рендере): меняет состояние и перерисовывает ТОЛЬКО ленту группы.
+        fast_state['expanded'] = not fast_state['expanded']
+        fast_state['page'] = 1
+        btn = _hdr_buttons['toggle']
+        btn.text = 'Свернуть' if fast_state['expanded'] else 'Развернуть'
+        btn._props['color'] = accent_btn if fast_state['expanded'] else 'gray'
+        btn.update()
+        fast_render()
+
+    # Шапка — нативные NiceGUI-элементы (тот же вид, что у классического
+    # рендера обеих вкладок: иконка папки, акцентное поле имени, outline-кнопки),
+    # лента миниатюр — один ui.html (1 websocket-сообщение на группу).
+    # ОБА блока создаются ВНУТРИ ui.card: раньше ui.html создавался вне карточки
+    # и под группой рисовалась «серая линия» — пустая карточка с рамкой.
+    _hdr_buttons = {}
     with ui.card().classes('w-full bg-gray-800 border border-gray-700 p-2 mb-4'):
-        with strip_el:
-            pass
+        with ui.row().classes('w-full justify-between items-center px-2 mb-2 flex-nowrap'):
+            with ui.row().classes('gap-2 items-center flex-1 min-w-0'):
+                ui.icon(folder_ico, color=accent_txt, size='sm')
+                name_input = ui.input(
+                    value=group_obj["name"],
+                    on_change=lambda e: fast_on_name(e.value),
+                ).classes('flex-1').props(
+                    f'dense borderless input-class="text-{accent_txt} font-bold text-lg"')
+                ui.label(f"(Файлов: {len(group)})").classes(
+                    f'font-bold text-{accent_txt} whitespace-nowrap')
+            with ui.row().classes('gap-2 items-center shrink-0'):
+                _hdr_buttons['all'] = ui.button(
+                    'Выделить', on_click=lambda: fast_on_group_action('all')).props('outline size=sm color=green')
+                _hdr_buttons['none'] = ui.button(
+                    'Снять', on_click=lambda: fast_on_group_action('none')).props('outline size=sm color=red')
+                _hdr_buttons['invert'] = ui.button(
+                    'Инверт.', on_click=lambda: fast_on_group_action('invert')).props(
+                    'outline size=sm color=blue').tooltip('Инвертировать выделение')
+                _hdr_buttons['toggle'] = ui.button(
+                    'Свернуть' if fast_state['expanded'] else 'Развернуть',
+                    on_click=lambda: fast_toggle()).props(
+                    f'size=sm color={accent_btn if fast_state["expanded"] else "gray"}')
+        strip_el = ui.html(fast_build_html(), sanitize=False).classes('w-full')
 
     strips[group_idx] = {
         'group': group, 'group_ref': group_obj['ref'], 'state': fast_state,
         'render': fast_render, 'pager_cb': fast_on_pager,
         'action_cb': fast_on_group_action, 'name_cb': fast_on_name,
-        'page_size': page_size}
+        'toggle_cb': fast_toggle, 'buttons': _hdr_buttons,
+        'name_input': name_input, 'page_size': page_size}
     return strips[group_idx]
 
 
@@ -5018,8 +5048,13 @@ FAST_DUPES_CSS = """<style>
 .dupe-ctx-item:hover{background:rgba(249,115,22,.18)}
 .dupe-ctx-sep{height:1px;background:#374151;margin:4px 0}
 .dupe-ctx-danger{color:#f87171}
-.dupe-strip{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;width:100%}
+.dupe-strip{display:block;width:100%}
 .dupe-strip-cards{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;width:100%}
+/* СВЕРНУТО = одна строка карточек с горизонтальной прокруткой (как в классическом рендере) */
+.dupe-strip[data-collapsed="1"] .dupe-strip-cards{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}
+.dupe-strip[data-collapsed="1"] .dupe-strip-cards::-webkit-scrollbar{height:8px}
+.dupe-strip[data-collapsed="1"] .dupe-strip-cards::-webkit-scrollbar-thumb{background:#374151;border-radius:4px}
+.dupe-strip[data-collapsed="1"] .dupe-strip-cards::-webkit-scrollbar-track{background:#1f2937;border-radius:4px}
 .dupe-card{width:200px;flex-shrink:0;position:relative;background:#111827;border:1px solid #374151;border-radius:.25rem;overflow:hidden;transition:border-color .2s}
 .dupe-card:hover{border-color:#f97316}
 .dupe-ckbox-wrap{position:absolute;top:8px;left:8px;background:rgba(0,0,0,.6);border-radius:.25rem;padding:0 4px;z-index:10;display:flex;align-items:center}
@@ -5035,33 +5070,19 @@ FAST_DUPES_CSS = """<style>
 .dupe-pager-btn{background:none;border:1px solid #f97316;color:#f97316;border-radius:.25rem;padding:2px 10px;cursor:pointer;font-size:13px}
 .dupe-pager-btn:hover{background:rgba(249,115,22,.15)}
 .dupe-pager-label{color:#9ca3af;font-size:12px;font-weight:700}
-.dupe-more-card{width:160px;flex-shrink:0;height:210px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:#111827;border:1px dashed #4b5563;border-radius:.25rem;color:#d1d5db;font-weight:700}
+.dupe-more-card{width:200px;flex-shrink:0;height:210px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:#111827;border:1px dashed #6b7280;border-radius:.25rem;cursor:pointer;transition:border-color .2s}
 .dupe-more-card:hover{border-color:#f97316}
-.dupe-strip-header{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;margin-bottom:8px;border-radius:.25rem;cursor:pointer;-webkit-user-select:none;user-select:none}
-.dupe-strip-header:hover{background:rgba(249,115,22,.08)}
-.dupe-hdr-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap}
-.dupe-hdr-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
-.dupe-chevron{color:#f97316;font-size:20px;width:24px;text-align:center;transition:transform .2s;display:inline-block}
-.dupe-strip-header[data-collapsed="1"] .dupe-chevron{transform:rotate(-90deg)}
-.dupe-folder-ico{color:#fb923c;font-size:18px}
-.dupe-group-name-input{background:transparent;border:none;color:#fb923c;font-weight:700;font-size:18px;outline:none;width:min(40vw,340px)}
-.dupe-count-label{color:#fb923c;font-weight:700;white-space:nowrap}
-.dupe-hdr-btn{background:none;border:1px solid currentColor;border-radius:.25rem;padding:2px 10px;cursor:pointer;font-size:13px;color:#9ca3af}
-.dupe-hdr-green{color:#4ade80}
-.dupe-hdr-red{color:#f87171}
-.dupe-hdr-blue{color:#60a5fa}
+.dupe-more-ico{font-size:2.6rem;color:#6b7280;line-height:1}
+.dupe-more-label{color:#d1d5db;font-weight:700;font-size:18px;text-align:center}
+.dupe-more-hint{color:#fb923c;font-size:10px;text-align:center}
 .dupe-ckbox-wrap input.dupe-ckbox{width:18px;height:18px;margin:0;accent-color:#f97316;cursor:pointer;display:block}
 /* AI Сортировка (tab=cluster): та же лента, фиолетовый акцент */
 .dupe-strip[data-tab="cluster"] .dupe-ckbox-wrap input.dupe-ckbox{accent-color:#a78bfa}
 .dupe-strip[data-tab="cluster"] .dupe-card:hover{border-color:#a78bfa}
-.dupe-strip[data-tab="cluster"] .dupe-chevron{color:#a78bfa}
-.dupe-strip[data-tab="cluster"] .dupe-folder-ico{color:#c4b5fd}
-.dupe-strip[data-tab="cluster"] .dupe-group-name-input{color:#c4b5fd}
-.dupe-strip[data-tab="cluster"] .dupe-count-label{color:#c4b5fd}
-.dupe-strip[data-tab="cluster"] .dupe-strip-header:hover{background:rgba(167,139,250,.10)}
+.dupe-strip[data-tab="cluster"] .dupe-more-card:hover{border-color:#a78bfa}
+.dupe-strip[data-tab="cluster"] .dupe-more-hint{color:#c4b5fd}
 .dupe-strip[data-tab="cluster"] .dupe-pager-btn{border-color:#a78bfa;color:#a78bfa}
 .dupe-strip[data-tab="cluster"] .dupe-pager-btn:hover{background:rgba(167,139,250,.15)}
-.dupe-strip[data-tab="cluster"] .dupe-more-card:hover{border-color:#a78bfa}
 </style>"""
 
 # Shared context menu markup, built ONCE in the page body (plain DOM, no Vue):
@@ -5088,13 +5109,6 @@ FAST_DUPES_JS = """<script>
 window.dupeEvent = function(tab, kind, gid, path, shift, val){
   emitEvent('dupeEvent', {tab: tab, kind: kind, gid: gid, path: path,
                           shift: shift, val: (val === undefined ? null : val)});
-};
-window.dupeHdrClick = function(tab, gid, t){
-  if (t.closest && t.closest('.dupe-hdr-right')) return;  // кнопки/инпут в шапке: свои обработчики
-  emitEvent('dupeHeader', {tab: tab, gid: gid});
-};
-window.dupeGroupAct = function(tab, gid, act){
-  emitEvent('dupeGroupAction', {tab: tab, gid: gid, act: act});
 };
 window.dupePager = function(tab, gid, act){
   emitEvent('dupePager', {tab: tab, gid: gid, act: act});
@@ -5151,14 +5165,6 @@ document.addEventListener('click', function(e){
   var gid = parseInt(s.getAttribute('data-gid'), 10);
   if (e.target.classList.contains('dupe-pager-btn')){
     window.dupePager(tab, gid, e.target.getAttribute('data-act'));
-    return;
-  }
-  var hdr = e.target.closest('.dupe-strip-header');
-  if (hdr){
-    if (e.target.classList && e.target.classList.contains('dupe-group-name-input')) return;  // клик в поле имени: не сворачивать
-    var gbtn = e.target.closest('.dupe-hdr-btn');
-    if (gbtn) window.dupeGroupAct(tab, gid, gbtn.getAttribute('data-gact'));
-    else window.dupeHdrClick(tab, gid, e.target);
     return;
   }
   var more = e.target.closest('.dupe-more-card');
@@ -5323,24 +5329,6 @@ async def index_page():
 
     ui.on('dupeEvent', _on_strip_event)
 
-    def _on_strip_header(e):
-        # Клик по шапке: развернуть/свернуть ленту (сворачивание доступно
-        # всегда, даже для маленьких групп — это требование пользователя).
-        payload = _fast_payload(e)
-        _fast_log_evt('dupeHeader', payload)
-        if not payload:
-            return
-        tab = _tab_of(payload)
-        if tab is None:
-            return
-        def _toggle(strip):
-            strip['state']['expanded'] = not strip['state']['expanded']
-            strip['state']['page'] = 1
-            strip['render']()
-        _dispatch_gid(payload, tab, _toggle)
-
-    ui.on('dupeHeader', _on_strip_header)
-
     def _on_strip_expand(e):
         # Чип «+ ещё N»: развернуть группу
         payload = _fast_payload(e)
@@ -5352,29 +5340,12 @@ async def index_page():
             return
         def _expand(strip):
             if not strip['state']['expanded']:
-                strip['state']['expanded'] = True
-                strip['state']['page'] = 1
-                strip['render']()
+                # через toggle_cb: он и ленту перерисует, и нативную кнопку
+                # «Свернуть/Развернуть» в шапке синхронизирует (текст+цвет).
+                strip['toggle_cb']()
         _dispatch_gid(payload, tab, _expand)
 
     ui.on('dupeExpand', _on_strip_expand)
-
-    def _on_strip_group_action(e):
-        # {tab, gid, act: all/none/invert} — сама работа делает замыкание
-        # группы (fast_on_group_action): всегда правильный список путей.
-        payload = _fast_payload(e)
-        _fast_log_evt('dupeGroupAction', payload)
-        if not payload:
-            return
-        tab = _tab_of(payload)
-        if tab is None:
-            return
-        act = payload.get('act')
-        if act not in ('all', 'none', 'invert'):
-            return
-        _dispatch_gid(payload, tab, lambda strip: strip['action_cb'](act))
-
-    ui.on('dupeGroupAction', _on_strip_group_action)
 
     def _on_strip_pager(e):
         # {tab, gid, act: prev/next} — ре-рендерится только лента кликнутой
@@ -5394,20 +5365,6 @@ async def index_page():
             _spawn(strip['pager_cb'](act))
 
     ui.on('dupePager', _on_strip_pager)
-
-    def _on_strip_name(e):
-        # {tab, gid, value} — переименование группы через её замыкание.
-        payload = _fast_payload(e)
-        _fast_log_evt('dupeGroupName', payload)
-        if not payload:
-            return
-        tab = _tab_of(payload)
-        if tab is None:
-            return
-        value = payload.get('value', '')
-        _dispatch_gid(payload, tab, lambda strip: strip['name_cb'](value))
-
-    ui.on('dupeGroupName', _on_strip_name)
 
     def _on_strip_notify(e):
         payload = _fast_payload(e)
@@ -7052,10 +7009,11 @@ async def index_page():
                     group = group_obj["paths"]
 
                     if state.fast_group_cards:
-                        # === БЫСТРЫЙ РЕНДЕР: вся группа — один HTML-блок ===
-                        # По умолчанию РАЗВЕРНУТА (вся лента видна), клик по
-                        # шапке сворачивает до одной строки (24 карточки + чип
-                        # «ещё N»). Пагинация внутри ленты — только для >150.
+                        # === БЫСТРЫЙ РЕНДЕР: шапка группы — нативные NiceGUI-
+                        # элементы, лента — один HTML-блок. По умолчанию
+                        # РАЗВЕРНУТА; кнопка «Свернуть» в шапке складывает
+                        # группу в ОДНУ строку (горизонтальная прокрутка) +
+                        # чип «ещё N». Пагинация внутри ленты — только для >150.
                         fast_render_group_card('dupes', group_idx, group_obj, _info_map,
                                                collapsed_cap=FAST_DUPES_COLLAPSED,
                                                page_size=FAST_DUPES_PAGE,
@@ -8508,11 +8466,12 @@ async def index_page():
 
                         async def render_cluster_group(group_idx, group):
                             if state.fast_group_cards:
-                                # === БЫСТРЫЙ РЕНДЕР (как на «Дубликатах»): вся
-                                # группа — один HTML-блок; по умолчанию СВЕРНУТА
-                                # (старое поведение кластеризации), клик по шапке
-                                # или чип «+ ещё N» разворачивает; пагинация
-                                # внутри ленты для >60 карточек.
+                                # === БЫСТРЫЙ РЕНДЕР (как на «Дубликатах»): шапка —
+                                # нативные элементы, лента — один HTML-блок; по
+                                # умолчанию СВЕРНУТА (старое поведение кластери-
+                                # зации): одна строка + чип «+ ещё N»; кнопка
+                                # «Развернуть» в шапке и чип разворачивают;
+                                # пагинация внутри ленты для >60 карточек.
                                 fast_render_group_card('cluster', group_idx, group, _info_map,
                                                        collapsed_cap=COLLAPSED_CAP,
                                                        page_size=ITEMS_PER_PAGE_CLUSTER,

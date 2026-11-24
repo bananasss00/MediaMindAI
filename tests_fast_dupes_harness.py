@@ -13,11 +13,13 @@ and therefore passed while the real UI was dead.)
 Covers:
   - the ui.on wiring itself (listeners exist on client.layout, payload arrives)
   - page arrows advance state.dupes_page AND re-deliver strips
-  - strip header click collapses/expands (data-collapsed flips, cap cards)
-  - group Выделить/Снять/Инверт. flip delivered checkboxes — including on
-    PAGE 2 (gid is page-relative; the old code targeted the wrong group)
+  - native group header (NiceGUI): Свернуть/Развернуть button collapses/expands
+    (data-collapsed flips, one scrollable row of cards + chip), Выделить/
+    Снять/Инверт. flip delivered checkboxes — including on PAGE 2 (gid is
+    page-relative; the old code targeted the wrong group)
   - strip inner pager (prev/next) for groups > page_size
-  - group rename updates the ORIGINAL results dict (via strip closure)
+  - group rename via the REAL ui.input event path updates the ORIGINAL results
+    dict (via strip closure)
   - card checkbox toggles state.sel_dupes, incl. shift-range within a group
   - context-menu action routes to the server dispatcher (ui.on wire)
   - cluster tab (AI Сортировка): renders fast strips collapsed by default,
@@ -59,8 +61,8 @@ def find_strip_ids(user, tab=None):
     ids = []
     for eid, el in user.client.elements.items():
         inner = getattr(el, '_props', {}).get('innerHTML', '')
-        if isinstance(inner, str) and 'dupe-strip' in inner and 'dupe-strip-header' in inner:
-            if tab is None or f'data-tab="{tab}"' in inner.split('dupe-strip-header')[0]:
+        if isinstance(inner, str) and 'dupe-strip' in inner and 'dupe-card' in inner:
+            if tab is None or f'data-tab="{tab}"' in inner:
                 ids.append(eid)
     return sorted(ids)
 
@@ -103,6 +105,24 @@ def emit_like_browser(user, event_type, payload):
     return True
 
 
+def set_input_value(user, el, value):
+    """Drive a ui.input through its REAL value-update path exactly like the
+    browser does: Quasar sends update:model-value, NiceGUI's ValueElement
+    listens on update:value (its VALUE_PROP) and calls on_change."""
+    matched = [l for l in el._event_listeners.values()
+               if l.type == 'update:value' and l.handler is not None]
+    if not matched:
+        check('wiring: ui.input update:model-value listener', False, 'NOT REGISTERED')
+        return
+    with user:
+        for listener in matched:
+            # ValueElement._event_args_to_value returns e.args AS-IS (Quasar
+            # passes the new value directly), so args IS the value here.
+            ng_events.handle_event(listener.handler, ng_events.GenericEventArguments(
+                sender=el, client=user.client, args=value))
+    check('wiring: ui.input update:model-value listener', True)
+
+
 def registered_types(user):
     return {l.type for l in user.client.layout._event_listeners.values()}
 
@@ -134,8 +154,7 @@ async def main():
               client is not None and mm.state.page_client is client)
 
         # ---- 0) the ui.on wiring itself ------------------------------------
-        need = {'dupeEvent', 'dupeHeader', 'dupeExpand', 'dupeGroupAction',
-                'dupePager', 'dupeGroupName', 'dupeNotify', 'dupeCtxAction'}
+        need = {'dupeEvent', 'dupeExpand', 'dupePager', 'dupeNotify', 'dupeCtxAction'}
         have = registered_types(user)
         check('wiring: all fast-strip events registered on client.layout (ui.on)',
               need <= have, f'missing={need - have}')
@@ -168,8 +187,18 @@ async def main():
             return finish()
         eid0 = strip_ids[0]
         h = strip_html(user, eid0)
-        check('render: header ABOVE first card',
-              0 <= h.find('dupe-strip-header') < h.find('<div class="dupe-card"'))
+        s0 = mm.state.dupes_strips.get(0) or {}
+        s0_btns = s0.get('buttons', {})
+        check('render: native header registered (4 buttons + name input)',
+              all(k in s0_btns for k in ('all', 'none', 'invert', 'toggle'))
+              and s0.get('name_input') is not None)
+        check('render: header elements created BEFORE strip (same card, above cards)',
+              s0_btns and int(s0_btns['all'].id) < int(eid0)
+              and int(s0_btns['toggle'].id) < int(eid0),
+              f'btn_id={getattr(s0_btns.get("all"), "id", None)} strip_id={eid0}')
+        check('render: toggle button says Свернуть (dupes start expanded)',
+              s0_btns and s0_btns['toggle'].text == 'Свернуть',
+              f'text={getattr(s0_btns.get("toggle"), "text", None)}')
         check('render: group expanded by default (40 cards)', count_cards(h) == 40,
               f'cards={count_cards(h)}')
         check('render: strip carries data-tab=dupes', 'data-tab="dupes"' in h)
@@ -180,9 +209,16 @@ async def main():
             for eid in sorted(elems):
                 el = elems[eid]
                 if getattr(el, 'tag', None) == 'q-btn' and el._props.get('icon') == 'chevron_right':
-                    nxt = elems.get(eid + 2)
-                    if nxt is not None and 'dupe-strip' in str(getattr(nxt, '_props', {}).get('innerHTML', '')):
-                        return elems.get(eid - 2), el
+                    # strip sits a few elements AFTER the arrows now: the group
+                    # card header (native rows/buttons) is rendered between the
+                    # pager and the ui.html strip -> scan a window, not eid+2.
+                    for off in range(1, 40):
+                        nxt = elems.get(eid + off)
+                        if nxt is not None and 'dupe-strip' in str(getattr(nxt, '_props', {}).get('innerHTML', '')):
+                            left = elems.get(eid - 2)
+                            if left is not None and getattr(left, '_props', {}).get('icon') == 'chevron_left':
+                                return left, el
+                            return None, el
             return None, None
         dupes_left, dupes_right = dupes_pager_pair()
         check('pager: dupes chevron buttons identified',
@@ -209,7 +245,7 @@ async def main():
         h = strip_html(user, strip_ids[0])
         check('page2: first strip renders the 200-item group', count_cards(h) == 150,
               f'cards={count_cards(h)}')
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'all'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['all'])
         await drain(0.5)
         h = strip_html(user, strip_ids[0])
         check('page2: Vydelyt checks the RENDERED group (150 visible of 200)',
@@ -218,15 +254,15 @@ async def main():
               all(mm.state.sel_dupes.get(p) is True for p in g3_paths))
         check('page2: page-1 group 0 untouched',
               not any(mm.state.sel_dupes.get(p) for p in g0_paths))
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'none'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['none'])
         await drain(0.5)
         check('page2: Snyat clears the rendered group',
               all(not mm.state.sel_dupes.get(p) for p in g3_paths))
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'invert'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['invert'])
         await drain(0.5)
         check('page2: Invert. re-checks the rendered group',
               checked_count(strip_html(user, strip_ids[0])) == 150)
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'none'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['none'])
         await drain(0.3)
 
         # ---- 3) strip inner pager (>150 expanded) ---------------------------
@@ -250,37 +286,40 @@ async def main():
         strip_ids = find_strip_ids(user, 'dupes')
         eid0 = strip_ids[0]
         h = strip_html(user, eid0)
-        check('collapse: expanded before header click',
+        check('collapse: expanded before toggle click',
               'data-collapsed="0"' in h and count_cards(h) == 40)
-        emit_like_browser(user, 'dupeHeader', {'tab': 'dupes', 'gid': 0})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['toggle'])
         await drain(0.4)
         h = strip_html(user, eid0)
         check('collapse: data-collapsed flipped to 1', 'data-collapsed="1"' in h)
-        check('collapse: <=24 cards + «eshyo N» chip', count_cards(h) <= 24 and '+ ещё 16' in h,
+        check('collapse: one scrollable row (<=24 cards) + «eshyo N» chip',
+              count_cards(h) <= 24 and '+ ещё 16' in h,
               f'cards={count_cards(h)}')
-        emit_like_browser(user, 'dupeHeader', {'tab': 'dupes', 'gid': 0})
+        check('collapse: toggle button now says Развернуть (gray)',
+              mm.state.dupes_strips[0]['buttons']['toggle'].text == 'Развернуть')
+        click_button(user, mm.state.dupes_strips[0]['buttons']['toggle'])
         await drain(0.4)
         h = strip_html(user, eid0)
         check('collapse: expands back to full strip', 'data-collapsed="0"' in h and count_cards(h) == 40)
 
         # ---- 5) group select / deselect / invert (page 1) --------------------
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'all'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['all'])
         await drain(0.4)
         h = strip_html(user, eid0)
         check('select: Vydelyt -> all 40 checked', checked_count(h) == 40, f'checked={checked_count(h)}')
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'none'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['none'])
         await drain(0.4)
         h = strip_html(user, eid0)
         check('select: Snyat -> none checked', checked_count(h) == 0)
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'invert'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['invert'])
         await drain(0.4)
         h = strip_html(user, eid0)
         check('select: Invert. -> all 40 checked', checked_count(h) == 40, f'checked={checked_count(h)}')
-        emit_like_browser(user, 'dupeGroupAction', {'tab': 'dupes', 'gid': 0, 'act': 'none'})
+        click_button(user, mm.state.dupes_strips[0]['buttons']['none'])
         await drain(0.3)
 
-        # ---- 6) group rename (through strip closure -> original dict) --------
-        emit_like_browser(user, 'dupeGroupName', {'tab': 'dupes', 'gid': 0, 'value': 'Переименовано'})
+        # ---- 6) group rename (REAL ui.input path -> original dict) -----------
+        set_input_value(user, mm.state.dupes_strips[0]['name_input'], 'Переименовано')
         await drain(0.4)
         check('rename: dupes_results[0].name updated via closure',
               mm.state.dupes_results[0]['name'] == 'Переименовано',
@@ -360,27 +399,42 @@ async def main():
         if c_ids:
             ch = strip_html(user, c_ids[0])
             check('cluster: strips carry data-tab=cluster', 'data-tab="cluster"' in ch)
-            check('cluster: collapsed by default (30 cards + chip)',
+            check('cluster: collapsed by default (30 cards + chip, one row)',
                   'data-collapsed="1"' in ch and count_cards(ch) == 30 and '+ ещё 10' in ch,
                   f'cards={count_cards(ch)}')
-            emit_like_browser(user, 'dupeHeader', {'tab': 'cluster', 'gid': 0})
+            check('cluster: toggle button says Развернуть (starts collapsed)',
+                  mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Развернуть',
+                  mm.state.cluster_strips[0]['buttons']['toggle'].text)
+            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
             await drain(0.4)
             ch = strip_html(user, c_ids[0])
-            check('cluster: header click expands (40 cards)',
+            check('cluster: toggle expands (40 cards)',
                   'data-collapsed="0"' in ch and count_cards(ch) == 40, f'cards={count_cards(ch)}')
-            emit_like_browser(user, 'dupeGroupAction', {'tab': 'cluster', 'gid': 0, 'act': 'all'})
+            click_button(user, mm.state.cluster_strips[0]['buttons']['all'])
             await drain(0.4)
             ch = strip_html(user, c_ids[0])
             check('cluster: Vydelyt checks all 40', checked_count(ch) == 40,
                   f'checked={checked_count(ch)}')
-            emit_like_browser(user, 'dupeGroupAction', {'tab': 'cluster', 'gid': 0, 'act': 'invert'})
+            click_button(user, mm.state.cluster_strips[0]['buttons']['invert'])
             await drain(0.4)
             check('cluster: Invert. clears all 40', checked_count(strip_html(user, c_ids[0])) == 0)
             # collapse back for parity
-            emit_like_browser(user, 'dupeHeader', {'tab': 'cluster', 'gid': 0})
+            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
+            await drain(0.3)
+            # chip expand (browser dupeExpand flow) must ALSO sync the native
+            # toggle button: the strip alone expanding while the header still
+            # says «Развернуть» is exactly the desync bug the e2e run caught.
+            emit_like_browser(user, 'dupeExpand', {'tab': 'cluster', 'gid': 0})
+            await drain(0.4)
+            ch = strip_html(user, c_ids[0])
+            check('cluster: chip expand flips strip AND syncs toggle button',
+                  'data-collapsed="0"' in ch
+                  and mm.state.cluster_strips[0]['buttons']['toggle'].text == 'Свернуть',
+                  f"btn={mm.state.cluster_strips[0]['buttons']['toggle'].text}")
+            click_button(user, mm.state.cluster_strips[0]['buttons']['toggle'])
             await drain(0.3)
             # strip inner pager on the 100-item group (gid 1): expand, then page
-            emit_like_browser(user, 'dupeHeader', {'tab': 'cluster', 'gid': 1})
+            click_button(user, mm.state.cluster_strips[1]['buttons']['toggle'])
             await drain(0.4)
             ch1 = strip_html(user, c_ids[1])
             check('cluster: 100-item group expands to 60 + pager',
@@ -397,8 +451,8 @@ async def main():
                 await asyncio.wait_for(cgal.refresh(), timeout=10)
             await drain(0.3)
             c_ids2 = find_strip_ids(user, 'cluster')
-            if c_ids2:
-                emit_like_browser(user, 'dupeGroupAction', {'tab': 'cluster', 'gid': 0, 'act': 'all'})
+            if c_ids2 and mm.state.cluster_strips.get(0):
+                click_button(user, mm.state.cluster_strips[0]['buttons']['all'])
                 await drain(0.4)
                 # page 2 holds groups 3.. of 3 groups? 3 groups/3 per page -> only
                 # 1 page; regenerate a 9-group set to actually test page 2.
@@ -411,7 +465,7 @@ async def main():
                 await asyncio.wait_for(cgal.refresh(), timeout=10)
             await drain(0.3)
             c_ids2 = find_strip_ids(user, 'cluster')
-            emit_like_browser(user, 'dupeGroupAction', {'tab': 'cluster', 'gid': 0, 'act': 'all'})
+            click_button(user, mm.state.cluster_strips[0]['buttons']['all'])
             await drain(0.4)
             grp3 = mm.state.cluster_results[3]['paths']
             grp0 = mm.state.cluster_results[0]['paths']
