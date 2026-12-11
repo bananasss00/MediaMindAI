@@ -4407,6 +4407,11 @@ class AppState:
         self.chars_clip_gap_sec = 2.0    # склеивать пропуски короче, сек
         self.chars_clip_pad_sec = 0.3    # паддинг до/после отрезка, сек
         self.chars_clip_max = 0          # максимум клипов на персонажа (0 = без лимита)
+        # Auto-crop of characters (SAM 2.1 point prompts)
+        self.crops_result = None         # последний автокроп (общее состояние API и UI)
+        self.chars_crop_pad_pct = 5.0    # паддинг кропа, % от большей стороны маски SAM
+        self.chars_crop_transparent = False  # PNG в RGBA: маска SAM как альфа-канал
+        self.chars_crop_out_dir = ""     # папка выхода кропов ("" = <проект>/crops)
         # Legacy-ключи старого вида вкладки (для миграции конфига)
         self.chars_base_dir = ""
         self.chars_crops_dir = ""
@@ -4953,6 +4958,18 @@ def reveal_file_native(filepath):
             else: # Fallback для остальных Linux
                 subprocess.Popen(['xdg-open', os.path.dirname(filepath)])
     except Exception as e: 
+        safe_notify(state.page_client, f"Ошибка открытия папки: {e}", type='negative')
+
+def open_folder_native(folder):
+    """Open a folder in the file manager (кнопка «📂» у карточек персонажей)."""
+    try:
+        if os.name == 'nt':
+            os.startfile(folder)
+        elif sys.platform == 'darwin':
+            subprocess.run(['open', folder])
+        else:
+            subprocess.Popen(['xdg-open', folder])
+    except Exception as e:
         safe_notify(state.page_client, f"Ошибка открытия папки: {e}", type='negative')
 
 def pick_folder_native():
@@ -6810,6 +6827,9 @@ async def index_page():
             'clip_gap_sec': float(state.chars_clip_gap_sec),
             'clip_pad_sec': float(state.chars_clip_pad_sec),
             'clip_max': int(state.chars_clip_max),
+            'crops_out': state.chars_crop_out_dir.strip(),
+            'crop_pad_pct': float(state.chars_crop_pad_pct),
+            'crop_transparent': bool(state.chars_crop_transparent),
         }
 
     def _chars_save_settings():
@@ -6827,6 +6847,9 @@ async def index_page():
             'chars_clip_gap_sec': state.chars_clip_gap_sec,
             'chars_clip_pad_sec': state.chars_clip_pad_sec,
             'chars_clip_max': state.chars_clip_max,
+            'chars_crop_pad_pct': state.chars_crop_pad_pct,
+            'chars_crop_transparent': state.chars_crop_transparent,
+            'chars_crop_out_dir': state.chars_crop_out_dir.strip(),
             'ffmpeg_path': state.chars_ffmpeg,
         })
 
@@ -6875,6 +6898,39 @@ async def index_page():
         # Готовые части не перезаписываются: прерванный прогон продолжается
         # Только части; склейка в full.mp4 — отдельная кнопка «🔗 Склеить»
         return _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
+
+    def _chars_stage_crops(cfgd, clusters):
+        """Auto-crop of selected characters via SAM 2.1 point prompts.
+
+        Re-runs the cached detection analysis (fractions of a second) to get
+        the per-frame face list the SAM prompts are built from.
+        """
+        project = cfgd['project']
+        crops_root = (cfgd.get('crops_out') or '').strip() or _chars_project_dirs(project)['crops']
+        os.makedirs(crops_root, exist_ok=True)
+        ana = _chars_stage_chars(cfgd)
+        by_id = {c['id']: c for c in ana['clusters']}
+        selected = [by_id[c['id']] for c in clusters if c['id'] in by_id]
+        if not selected:
+            raise Exception('Выбранные персонажи не найдены — перезапустите этап «Персонажи»')
+        datasets = _chars_crops_worker(selected, ana, crops_root,
+                                       float(cfgd.get('crop_pad_pct', 5.0)) / 100.0,
+                                       bool(cfgd.get('crop_transparent', False)))
+        return {'crops_root': crops_root, 'total_characters': len(ana['clusters']),
+                'datasets': datasets}
+
+    def _chars_open_crops(cid):
+        """Open the character's crops folder in the file manager."""
+        root = ''
+        if state.crops_result and state.crops_result.get('crops_root'):
+            root = state.crops_result['crops_root']
+        elif state.chars_project_dir.strip():
+            root = _chars_project_dirs(state.chars_project_dir.strip())['crops']
+        folder = os.path.join(root, f'character_{int(cid):02d}') if root else ''
+        if folder and os.path.isdir(folder):
+            open_folder_native(folder)
+        else:
+            ui.notify('Папка кропов не найдена — запустите «✂️ Кроп»', type='warning')
 
     def _chars_clear_char_subdirs(root):
         """Удаляет character_* подпапки — производные данные предыдущего прогона."""
@@ -6983,6 +7039,33 @@ async def index_page():
         except Exception as e:
             state.add_log(f'[Датасеты] ❌ Клипы: {e}')
             ui.notify(f'Ошибка клипов: {e}', type='negative')
+        finally:
+            state.is_processing = False
+            state.progress = 1.0
+            state.status_text = 'Готово'
+            characters_gallery_ui.refresh()
+
+    async def run_chars_stage_crops():
+        cfgd = _chars_cfg()
+        clusters = _chars_selected_clusters()
+        if not clusters:
+            ui.notify('Выберите персонажей в галерее', type='warning')
+            return
+        if not _chars_validate(cfgd, True, True):
+            return
+        _chars_save_settings()
+        state.is_processing = True
+        search_engine.cancel_flag = False
+        state.status_text = 'Датасеты: автокроп персонажей (SAM 2.1)...'
+        try:
+            result = await run.io_bound(_chars_stage_crops, cfgd, clusters)
+            state.crops_result = result
+            n_files = sum(len(d.get('files') or []) for d in result['datasets'])
+            state.add_log(f'[Датасеты] ✅ Кропы: {len(result["datasets"])} перс., {n_files} крапов -> {result["crops_root"]}')
+            ui.notify(f'Кропы: {n_files}', type='positive')
+        except Exception as e:
+            state.add_log(f'[Датасеты] ❌ Кропы: {e}')
+            ui.notify(f'Ошибка автокропа: {e}', type='negative')
         finally:
             state.is_processing = False
             state.progress = 1.0
@@ -7100,6 +7183,13 @@ async def index_page():
         clusters = state.characters_result
         sel = state.sel_characters
         n_sel = sum(1 for v in sel.values() if v)
+        # Crop counters from the last «✂️ Кроп» run (shared state.crops_result)
+        crops_by_id = {}
+        for _d in ((state.crops_result or {}).get('datasets') or []):
+            try:
+                crops_by_id[int(_d.get('id'))] = _d
+            except (TypeError, ValueError):
+                pass
         with ui.column().classes('w-full h-full flex flex-col p-0 m-0 gap-0 relative'):
             with ui.column().classes('w-full shrink-0 bg-gray-900 p-4 pb-2 border-b border-gray-800 z-20 gap-0 shadow-md'):
                 with ui.row().classes('w-full flex justify-between items-center p-2 bg-gray-800 rounded-lg'):
@@ -7110,6 +7200,7 @@ async def index_page():
                         ui.label(f'Выбрано: {n_sel}').classes('text-gray-300 text-xs ml-2')
                     with ui.row().classes('gap-2 items-center'):
                         ui.checkbox('По сходству').bind_value(state, 'chars_ds_sort_similarity').props('dense color=teal').tooltip('Сортировать кадры датасета по сходству персонажу: первый файл — самое похожее лицо, далее по убыванию (префиксы 0001_, 0002_...). Выключено — старый порядок по номерам кадров')
+                        ui.button('✂️ Кроп', icon='content_cut', on_click=lambda: _spawn(run_chars_stage_crops())).props('color=pink-800 dense').tooltip('Нарезать крапы отмеченных персонажей по маскам SAM 2.1 (точечные промпты): паддинг и прозрачный фон — в группе «✂️ Кроп»')
                         ui.button('📦 Датасеты', icon='inventory', on_click=lambda: _spawn(run_chars_stage_datasets())).props('color=teal-800 dense').tooltip('Скопировать кадры отмеченных персонажей в подпапки проекта/datasets')
                         ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_chars_stage_clips())).props('color=orange-800 dense').tooltip('Нарезать клипы для отмеченных персонажей по настройкам «Нарезка клипов»')
                         ui.button('🔗 Склеить', icon='call_merge', on_click=lambda: _spawn(run_chars_concat())).props('color=purple-800 dense outline').tooltip('Склеить части клипов в один файл на персонажа (без пережатия)')
@@ -7118,6 +7209,7 @@ async def index_page():
                     for c in clusters:
                         cid = c['id']
                         crop = c.get('crop') or ''
+                        n_crops = len((crops_by_id.get(cid) or {}).get('files') or [])
                         safe_crop = urllib.parse.quote(crop) if crop else ''
                         tr = c.get('time_range_sec') or [0, 0]
                         first_frame = (c.get('all_frames') or [''])[0]
@@ -7134,9 +7226,10 @@ async def index_page():
                                 ui.label('Нет крапа').classes('w-full aspect-square flex items-center justify-center text-gray-500 bg-black')
                             with ui.column().classes('w-full p-2 bg-gray-800 gap-1'):
                                 ui.label(f'Персонаж {cid}').classes('text-teal-300 font-bold text-sm')
-                                ui.label(f"Лиц: {c['faces']} · Кадров: {c['frames']}").classes('text-gray-300 text-xs')
+                                ui.label(f"Лиц: {c['faces']} · Кадров: {c['frames']} · Кропов: {n_crops}").classes('text-gray-300 text-xs')
                                 ui.label(f'Сек: {tr[0]}–{tr[1]}').classes('text-gray-400 text-xs')
                                 with ui.row().classes('w-full justify-end gap-1'):
+                                    ui.button('📂', on_click=lambda cid=cid: _chars_open_crops(cid)).props('flat round dense color=white').tooltip('Папка кропов персонажа (последний прогон «✂️ Кроп»)')
                                     ui.button(icon='folder', on_click=lambda p=crop: reveal_file_native(p) if p else None).props('flat round dense color=white').tooltip('Папка крапа')
                                     ui.button(icon='video_library', on_click=lambda p=first_frame: reveal_file_native(p) if p else None).props('flat round dense color=white').tooltip('Папка кадров')
 
@@ -7968,6 +8061,11 @@ async def index_page():
             state.chars_clip_gap_sec = float(cfg.get('chars_clip_gap_sec', state.chars_clip_gap_sec))
             state.chars_clip_pad_sec = float(cfg.get('chars_clip_pad_sec', state.chars_clip_pad_sec))
             state.chars_clip_max = int(cfg.get('chars_clip_max', state.chars_clip_max))
+            state.chars_crop_pad_pct = float(cfg.get('chars_crop_pad_pct', state.chars_crop_pad_pct))
+            state.chars_crop_transparent = bool(cfg.get('chars_crop_transparent', state.chars_crop_transparent))
+            state.chars_crop_out_dir = str(cfg.get('chars_crop_out_dir', state.chars_crop_out_dir) or '')
+            if not state.chars_crop_out_dir and state.chars_project_dir.strip():
+                state.chars_crop_out_dir = os.path.join(state.chars_project_dir.strip(), 'crops')
             with ui.column().classes('w-[360px] shrink-0 bg-gray-900 rounded-xl border border-gray-800 shadow-lg flex flex-col overflow-hidden p-0 gap-0'):
                 with ui.row().classes('w-full p-4 pb-2 shrink-0 border-b border-gray-800 bg-gray-900 z-10'):
                     ui.label('Датасеты').classes('text-lg font-bold')
@@ -8038,6 +8136,21 @@ async def index_page():
                         chars_cmax = ui.number('макс. клипов', value=state.chars_clip_max, format='%.0f').classes('flex-1')
                         chars_cmax.bind_value(state, 'chars_clip_max')
                         chars_cmax.tooltip('Максимум клипов на персонажа (самые длинные по длительности). 0 = без лимита')
+                    ui.separator().classes('my-2')
+                    ui.label('✂️ Кроп').classes('text-teal-300 font-bold text-[11px] uppercase tracking-wider')
+                    with ui.row().classes('w-full gap-2 mt-1 items-center'):
+                        chars_cpad = ui.number('Паддинг, %', value=state.chars_crop_pad_pct, format='%.0f', step=1).classes('flex-1')
+                        chars_cpad.bind_value(state, 'chars_crop_pad_pct')
+                        chars_cpad.tooltip('Паддинг вокруг маски SAM при нарезке крапа: процент от большей стороны маски (по умолчанию 5%)')
+                        chars_ctrans = ui.checkbox('Прозрачный фон', value=state.chars_crop_transparent)
+                        chars_ctrans.bind_value(state, 'chars_crop_transparent')
+                        chars_ctrans.tooltip('Сохранять PNG в RGBA: маска SAM становится альфа-каналом, фон прозрачный')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_cout = ui.input('Папка выхода', value=state.chars_crop_out_dir).classes('flex-grow')
+                        chars_cout.bind_value(state, 'chars_crop_out_dir')
+                        chars_cout.tooltip('Куда класть крапы персонажей (подпапки character_NN). Пусто = <папка проекта>/crops')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_cout))).props('flat round dense').tooltip('Папка выхода кропов')
                 with ui.row().classes('w-full p-4 pt-2 shrink-0 border-t border-gray-800 bg-gray-900 z-10 gap-2 items-center'):
                     ui.button('🎞 Кадры', on_click=lambda: _spawn(run_chars_stage_frames())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Извлечь/обновить кадры из видео в проекта/frames (интервал и окно выше)')
                     ui.button('🎭 Персонажи', on_click=lambda: _spawn(run_chars_stage_chars())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Найти уникальных персонажей по лицам — карточки появятся в галерее справа')
@@ -10466,6 +10579,7 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
     if not SKLEARN_AVAILABLE:
         raise Exception('Установите scikit-learn: pip install scikit-learn')
     labels = DBSCAN(eps=eps, min_samples=min_samples, metric='cosine').fit_predict(X)
+    face_clusters = [int(l) for l in labels]  # cluster label per face (auto-crop input)
 
     clusters = defaultdict(list)
     noise = 0
@@ -10537,6 +10651,7 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
             best_first = list(frame_paths)
         out_clusters.append({
             'id': len(out_clusters) + 1,
+            'label': cid,
             'faces': len(members),
             'frames': len(frame_paths),
             'time_range_sec': [min(secs), max(secs)] if secs else None,
@@ -10546,8 +10661,208 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
             'crop': crop_path,
         })
     return {'files': files, 'faces': faces, 'clusters': out_clusters,
-            'noise': noise, 'crops_dir': crops_dir, 'cache_hit': cache_hit}
+            'noise': noise, 'crops_dir': crops_dir, 'cache_hit': cache_hit,
+            'face_clusters': face_clusters}
 
+
+# ==========================================
+# 5.1b. SAM 2.1 — автокроп персонажей точечными промптами
+# ==========================================
+# For every frame of a character's appearance SAM 2.1-tiny (ultralytics)
+# segments the character with point prompts: positive point = center of that
+# character's face bbox, negative point = center of the largest face bbox of a
+# DIFFERENT cluster in the same frame (only when such a face exists). The crop
+# is taken by MASK extent + pad_ratio padding, not by the detection box.
+SAM_WEIGHTS_URL = 'https://github.com/ultralytics/assets/releases/download/v8.4.0/sam2.1_t.pt'
+_sam_model = None
+_sam_model_lock = threading.Lock()
+
+
+def _sam_weights_path():
+    """Path to sam2.1_t.pt under the app's weights/ dir; auto-download with resume."""
+    wdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights')
+    os.makedirs(wdir, exist_ok=True)
+    path = os.path.join(wdir, 'sam2.1_t.pt')
+    if os.path.isfile(path) and os.path.getsize(path) > 1024 * 1024:
+        return path
+    import urllib.request
+    state.add_log(f'[Датасеты] SAM 2.1-tiny: скачиваю веса {SAM_WEIGHTS_URL}')
+    tmp = path + '.part'
+    try:
+        start = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+        req = urllib.request.Request(SAM_WEIGHTS_URL, headers={'User-Agent': 'MediaMindAI'})
+        if start:
+            req.add_header('Range', f'bytes={start}-')
+        with urllib.request.urlopen(req, timeout=300) as resp, \
+                open(tmp, 'ab' if (start and resp.status == 206) else 'wb') as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        shutil.move(tmp, path)
+    except Exception as e:
+        raise RuntimeError(f'Не удалось скачать sam2.1_t.pt: {e}') from e
+    state.add_log(f'[Датасеты] SAM 2.1-tiny: веса скачаны -> {path}')
+    return path
+
+
+def _sam_load_model():
+    """Load SAM 2.1-tiny once per process (module-level singleton)."""
+    global _sam_model
+    if _sam_model is not None:
+        return _sam_model
+    with _sam_model_lock:
+        if _sam_model is None:
+            try:
+                from ultralytics import SAM
+            except ImportError as e:
+                raise RuntimeError(
+                    'ultralytics не установлен — автокроп персонажей (SAM 2.1) требует: '
+                    'pip install ultralytics') from e
+            weights = _sam_weights_path()
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            state.add_log(f'[Датасеты] SAM 2.1-tiny: загрузка {os.path.basename(weights)} (device={device})')
+            _sam_model = SAM(weights)
+    return _sam_model
+
+
+def _chars_crops_worker(selected, ana, crops_root, pad_ratio=0.05, transparent_bg=False):
+    """Auto-crop selected characters with SAM 2.1 point prompts.
+
+    For every frame of every selected character: positive point = center of the
+    character's face bbox, negative point = center of the largest face bbox of a
+    DIFFERENT cluster in the same frame (only when such a face exists). Crop by
+    MASK extent + pad_ratio padding, clamped to frame bounds. Names carry rank
+    prefixes 0001_frame_NNNN.png (order = descending similarity to the cluster
+    centroid, same ranking as the dataset builder). Idempotent: existing files
+    are never re-cut, a re-run finishes an interrupted pass.
+    """
+    faces = ana['faces']
+    face_clusters = ana.get('face_clusters') or []
+    by_frame = defaultdict(list)
+    for i, f in enumerate(faces):
+        cid = face_clusters[i] if i < len(face_clusters) else -1
+        by_frame[f[0]].append((cid, f[1]))
+    model = _sam_load_model()
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    pad_ratio = max(0.0, float(pad_ratio))
+    made = 0
+    skipped = 0
+    datasets = []
+    total_frames = sum(len(c.get('best_first') or c['all_frames']) for c in selected)
+    done = 0
+    for c in selected:
+        label = f"character_{c['id']:02d}"
+        lab = c.get('label', c['id'] - 1)  # DBSCAN label (0-based) of this cluster
+        sub = os.path.join(crops_root, label)
+        os.makedirs(sub, exist_ok=True)
+        frames = c.get('best_first') or c['all_frames']
+        files = []
+        made_c = 0
+        skip_c = 0
+        for rank, fp in enumerate(frames, 1):
+            done += 1
+            state.progress = done / max(1, total_frames)
+            state.status_text = f'Кроп: {label} кадр {rank}/{len(frames)}'
+            if search_engine.cancel_flag:
+                raise Exception('Инференс отменен пользователем.')
+            entries = by_frame.get(fp) or []
+            pos_bb = None
+            neg_bb = None
+            for cid, bb in entries:
+                area = (bb[2] - bb[0]) * (bb[3] - bb[1])
+                if cid == lab:
+                    if pos_bb is None or area > (pos_bb[2] - pos_bb[0]) * (pos_bb[3] - pos_bb[1]):
+                        pos_bb = bb
+                elif cid >= 0 and cid != lab:
+                    if neg_bb is None or area > (neg_bb[2] - neg_bb[0]) * (neg_bb[3] - neg_bb[1]):
+                        neg_bb = bb
+            if pos_bb is None:
+                continue
+            n = _chars_frame_num(fp) or rank
+            name = f'{rank:04d}_frame_{n:04d}.png'
+            out = os.path.join(sub, name)
+            files.append(out)
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                skipped += 1
+                skip_c += 1
+                continue
+            arr = cv2.imread(fp, cv2.IMREAD_COLOR)
+            if arr is None:
+                state.add_log(f'[Датасеты] ❌ Кроп {label}/{name}: кадр не читается')
+                continue
+            H, W = arr.shape[:2]
+            pts = [[(pos_bb[0] + pos_bb[2]) / 2.0, (pos_bb[1] + pos_bb[3]) / 2.0]]
+            labels = [1]
+            if neg_bb is not None:
+                pts.append([(neg_bb[0] + neg_bb[2]) / 2.0, (neg_bb[1] + neg_bb[3]) / 2.0])
+                labels.append(0)
+            mask = None
+            try:
+                res = model.predict(arr, points=pts, labels=labels, device=device,
+                                    retina_masks=True, verbose=False)
+                if res:
+                    m = res[0].masks
+                    data = getattr(m, 'data', None)
+                    if data is not None:
+                        data = data.detach().cpu().numpy() if hasattr(data, 'detach') else np.asarray(data)
+                        if data.ndim == 2:
+                            data = data[None]
+                        if data.shape[0] and data.shape[1:] != (H, W):
+                            data = np.array([
+                                cv2.resize(x.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+                                for x in data])
+                        if data.shape[0]:
+                            px = int(pts[0][0]); py = int(pts[0][1])
+                            chosen = None
+                            for mi in range(data.shape[0]):
+                                if data[mi][py, px]:
+                                    chosen = data[mi]
+                                    break
+                            if chosen is None:
+                                chosen = data[int(np.argmax(data.reshape(data.shape[0], -1).sum(axis=1)))]
+                            if bool(chosen.any()):
+                                mask = chosen
+            except Exception as e:
+                state.add_log(f'[Датасеты] ⚠ SAM {label}/{name}: {e}')
+            if mask is not None:
+                ys, xs = np.nonzero(mask)
+                x1, x2 = int(xs.min()), int(xs.max())
+                y1, y2 = int(ys.min()), int(ys.max())
+            else:
+                # No mask — fall back to the face bbox with the same padding
+                x1, y1, x2, y2 = int(pos_bb[0]), int(pos_bb[1]), int(pos_bb[2]), int(pos_bb[3])
+            bw = max(1, x2 - x1 + 1)
+            bh = max(1, y2 - y1 + 1)
+            pad = pad_ratio * max(bw, bh)
+            X1 = int(max(0, round(x1 - pad)))
+            Y1 = int(max(0, round(y1 - pad)))
+            X2 = int(min(W, round(x2 + pad) + 1))
+            Y2 = int(min(H, round(y2 + pad) + 1))
+            crop_bgr = arr[Y1:Y2, X1:X2]
+            if transparent_bg and mask is not None:
+                rgba = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2BGRA)
+                rgba[:, :, 3] = mask[Y1:Y2, X1:X2].astype(np.uint8) * 255
+                cv2.imwrite(out, rgba)
+            else:
+                cv2.imwrite(out, crop_bgr)
+            made += 1
+            made_c += 1
+        datasets.append({
+            'label': label,
+            'id': c['id'],
+            'crop': c['crop'],
+            'dest': sub,
+            'frames': len(frames),
+            'time_range_sec': c['time_range_sec'],
+            'files': files,
+            'made': made_c,
+            'skipped': skip_c,
+        })
+        state.add_log(f'[Датасеты] Crops {label}: {made_c} cut, {skip_c} skipped (existing)')
+    state.add_log(f'[Датасеты] ✅ Crops: {made} cut, {skipped} skipped (existing) -> {crops_root}')
+    return datasets
 
 def _crop_source_frame(crop_ref):
     """Номер исходного кадра из имени крапа вида character_04_from_frame_0147.jpg."""
@@ -10900,6 +11215,109 @@ async def api_clips_cut(req: ClipsCutRequest):
         return out
     return task.as_dict(with_result=False)
 
+class CropsCutRequest(BaseModel):
+    video: Optional[str] = None          # исходное видео (кадры извлекаются автоматически)
+    project_dir: Optional[str] = None    # папка проекта (кадры/крапы/кэш внутри неё)
+    dir: Optional[str] = None            # папка с кадрами (если без видео)
+    interval: float = 1.0
+    range_start: Optional[float] = None
+    range_end: Optional[float] = None
+    stride: int = 1
+    use_cache: bool = True
+    eps: float = 0.5
+    min_samples: int = 2
+    det_thresh: float = 0.7
+    max_frames: int = 0
+    select_ids: Optional[list] = None
+    select_crops: Optional[list] = None
+    select_frames: Optional[list] = None
+    select_all: bool = False
+    pad_ratio: float = 0.05              # паддинг вокруг маски SAM (доля большей стороны)
+    transparent_bg: bool = False         # PNG в RGBA: маска SAM как альфа-канал
+    crops_dir: Optional[str] = None      # куда класть крапы (по умолчанию проекта/crops)
+    wait: bool = True
+    timeout: float = 1200
+
+
+def _api_crops_cut_worker(task, params):
+    global api_crops_last
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        frames_dir, video, project = _chars_resolve_frames(params)
+        ana = _api_analyze_for_params(params, frames_dir, project, video)
+        clusters = ana['clusters']
+        selected = _chars_select_clusters(clusters, params)
+        if not selected:
+            raise Exception('Ни один кластер не выбран (проверь select_ids/select_crops/select_frames)')
+        crops_root = params.get('crops_dir') or (
+            _chars_project_dirs(project)['crops'] if project else None)
+        if not crops_root:
+            raise Exception('Укажите crops_dir или project_dir')
+        os.makedirs(crops_root, exist_ok=True)
+        datasets = _chars_crops_worker(selected, ana, crops_root,
+                                      float(params.get('pad_ratio', 0.05)),
+                                      bool(params.get('transparent_bg', False)))
+        result = {'crops_root': crops_root, 'total_characters': len(clusters),
+                  'datasets': datasets}
+        state.crops_result = result
+        state.add_log(f"[API] ✅ Crops: {sum(len(d['files']) for d in datasets)} crops -> {crops_root}")
+        task.result = result
+        api_crops_last = {'params': params, 'result': result,
+                          'task_id': task.task_id, 'ts': time.time()}
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка автокропа персонажей: {e}')
+    finally:
+        state.is_processing = False
+        state.progress = 1.0
+        task.finished_at = time.time()
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+api_crops_last = None
+
+
+@app.post('/api/crops/cut')
+async def api_crops_cut(req: CropsCutRequest):
+    if not req.project_dir and not req.dir:
+        raise HTTPException(400, 'Укажите project_dir или dir')
+    if not (req.select_ids or req.select_crops or req.select_frames or req.select_all):
+        raise HTTPException(400, 'Выберите персонажей: select_ids / select_crops / select_frames / select_all')
+    params = {
+        'video': req.video, 'project_dir': req.project_dir, 'dir': req.dir,
+        'interval': float(req.interval), 'range_start': req.range_start, 'range_end': req.range_end,
+        'eps': float(req.eps), 'min_samples': max(1, int(req.min_samples)),
+        'det_thresh': float(req.det_thresh), 'max_frames': int(req.max_frames),
+        'crops_dir': req.crops_dir,
+        'stride': max(1, int(req.stride)), 'use_cache': bool(req.use_cache),
+        'select_ids': req.select_ids, 'select_crops': req.select_crops,
+        'select_frames': req.select_frames, 'select_all': req.select_all,
+        'pad_ratio': float(req.pad_ratio), 'transparent_bg': bool(req.transparent_bg),
+    }
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create('crops-cut', params)
+        state.is_processing = True   # close the race before the thread starts
+        threading.Thread(target=_api_crops_cut_worker, args=(task, params),
+                         daemon=True, name='api-crops-cut').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            out['crops_result'] = task.result
+        return out
+    return task.as_dict(with_result=False)
+
+
+@app.get('/api/crops/results')
+def api_crops_results():
+    if api_crops_last is None:
+        raise HTTPException(404, 'Автокроп персонажей ещё не запускался')
+    return api_crops_last
 
 class PipelineFramesRequest(BaseModel):
     video: str                           # исходное видео

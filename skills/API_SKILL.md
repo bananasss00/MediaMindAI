@@ -347,6 +347,63 @@ on both sides and cut from the video with ffmpeg.
 - Response `clips_result`: `{clips_root, video, clips_made, concatenated,
   characters[]}`; each entry: `{id, label, parts, full}`.
 
+#### `POST /api/crops/cut` — per-character auto-crops (SAM 2.1 point prompts)
+
+For each selected character every frame of its appearance is segmented with
+SAM 2.1-tiny (ultralytics): positive point = center of that character's face
+bbox in the frame, negative point = center of the largest face bbox assigned
+to a DIFFERENT cluster in the same frame (only when such a face exists,
+otherwise a single positive point). The crop is taken by MASK extent plus
+`pad_ratio` padding, clamped to frame bounds — not by the detection box.
+
+```json
+{
+  "video": "A:\\video\\movie.mp4",
+  "project_dir": "A:\\video\\movie_project",
+  "interval": 0.5,
+  "range_start": null,
+  "range_end": null,
+  "stride": 1,
+  "use_cache": true,
+  "eps": 0.5,
+  "min_samples": 2,
+  "det_thresh": 0.7,
+  "select_ids": [1, 2],
+  "select_crops": null,
+  "select_frames": null,
+  "select_all": false,
+  "pad_ratio": 0.05,
+  "transparent_bg": false,
+  "crops_dir": null,
+  "wait": true,
+  "timeout": 1200
+}
+```
+
+- Detection + clustering path is identical to `characters/count` (cached
+  `faces.json`/`faces.npz`), so re-runs skip detection entirely.
+- `pad_ratio` — padding around the mask extent, fraction of the mask's larger
+  side (default 0.05 = 5%).
+- `transparent_bg: true` — save RGBA PNG with the SAM mask as alpha channel;
+  default false = plain RGB crop.
+- `crops_dir` — defaults to `<project>/crops`.
+- Output: `<crops_dir>/character_NN/0001_frame_NNNN.png`, `0002_...` — rank
+  order = descending similarity to the cluster centroid (same ranking logic as
+  the dataset builder).
+- **Idempotent:** existing output files are never re-cut; a re-run cuts only
+  the missing ones and finishes an interrupted pass (same philosophy as clips).
+- Response `crops_result`: `{crops_root, total_characters,
+  datasets[]: {label, id, crop, dest, frames, time_range_sec, files[]}}`.
+- SAM 2.1-tiny weights auto-download to `weights/sam2.1_t.pt` next to the app
+  on first use (~78 MB, resume supported); the loaded model is a per-process
+  singleton. `ultralytics` is imported lazily — without it the endpoint fails
+  with a clear RuntimeError instead of breaking the app.
+- The payload is also shared with the UI as `state.crops_result` (the «Датасеты»
+  gallery shows a «кропов: N» counter per character card and a «📂» button to
+  open the character's crops folder).
+
+#### `GET /api/crops/results` — last crops run (same payload, cached)
+
 ### 3.3b Project folder layout (tab «Датасеты»)
 
 One project = one video. The project folder is pure output (the source video
@@ -427,6 +484,8 @@ given folders; results sorted by similarity descending.
 | GET | `/api/characters/results` | last characters run payload |
 | POST | `/api/characters/dataset` | copy per-character frame datasets into subfolders |
 | POST | `/api/clips/cut` | cut per-character clips (+ concat full.mp4) |
+| POST | `/api/crops/cut` | auto-crop selected characters via SAM 2.1 point prompts |
+| GET | `/api/crops/results` | last crops run payload |
 | POST | `/api/face/search` | find files matching a reference face |
 | GET | `/api/face/results` | last face search payload |
 | GET | `/media/<full path>` | the file itself (URL-encoded path) |
@@ -496,6 +555,14 @@ curl -X POST http://127.0.0.1:8190/api/clips/cut -H "Content-Type: application/j
      -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
           "eps":0.5,"select_ids":[2,3],"clip_gap_sec":2.0,"concat":true,"wait":true,"timeout":900}'
 
+# Auto-crops for two characters (SAM 2.1 point prompts, cached detection)
+curl -X POST http://127.0.0.1:8190/api/crops/cut -H "Content-Type: application/json" \
+     -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
+          "interval":0.5,"eps":0.5,"select_ids":[1,2],"pad_ratio":0.05,
+          "wait":true,"timeout":1200}'
+
+# Re-run the identical call -> everything skipped (idempotent), near-instant
+
 # Face search over a folder using a full reference photo
 curl -X POST http://127.0.0.1:8190/api/face/search -H "Content-Type: application/json" \
      -d '{"ref_img":"A:\\univer\\ref_face.jpg","dirs":["A:\\comfyui-temp\\output"],
@@ -563,6 +630,13 @@ print(get("/api/dupes/results?per_page=5"))
 - **Refreshable galleries must stay synchronous:** `characters_gallery_ui`
   has no `await` inside its body; an `await` there lets parallel `refresh()`
   calls interleave and the gallery renders twice in the panel.
+- **Crops are idempotent by rank name:** `0001_frame_NNNN.png` names are
+  deterministic (similarity rank over `best_first`), so a re-run skips every
+  existing file and cuts only what is missing — an interrupted pass is finished,
+  never redone.
+- **SAM weights:** the first `crops/cut` downloads `sam2.1_t.pt` (~78 MB) into
+  `weights/` next to the app (resume supported via a `.part` file); the loaded
+  model is a per-process singleton, so the first call pays the load cost once.
 - **Do not edit `state`/engine internals from outside the process**; the API is
   the only supported surface. If a capability is missing, extend the
   «5. REST API» section of `media_mind_ai.py` (before `if __name__`).
