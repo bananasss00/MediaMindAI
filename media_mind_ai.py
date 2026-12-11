@@ -4411,7 +4411,6 @@ class AppState:
         self.crops_result = None         # последний автокроп (общее состояние API и UI)
         self.chars_crop_pad_pct = 5.0    # паддинг кропа, % от большей стороны маски SAM
         self.chars_crop_transparent = False  # PNG в RGBA: маска SAM как альфа-канал
-        self.chars_crop_out_dir = ""     # папка выхода кропов ("" = <проект>/crops)
         # Legacy-ключи старого вида вкладки (для миграции конфига)
         self.chars_base_dir = ""
         self.chars_crops_dir = ""
@@ -6827,7 +6826,6 @@ async def index_page():
             'clip_gap_sec': float(state.chars_clip_gap_sec),
             'clip_pad_sec': float(state.chars_clip_pad_sec),
             'clip_max': int(state.chars_clip_max),
-            'crops_out': state.chars_crop_out_dir.strip(),
             'crop_pad_pct': float(state.chars_crop_pad_pct),
             'crop_transparent': bool(state.chars_crop_transparent),
         }
@@ -6849,7 +6847,6 @@ async def index_page():
             'chars_clip_max': state.chars_clip_max,
             'chars_crop_pad_pct': state.chars_crop_pad_pct,
             'chars_crop_transparent': state.chars_crop_transparent,
-            'chars_crop_out_dir': state.chars_crop_out_dir.strip(),
             'ffmpeg_path': state.chars_ffmpeg,
         })
 
@@ -6906,7 +6903,7 @@ async def index_page():
         the per-frame face list the SAM prompts are built from.
         """
         project = cfgd['project']
-        crops_root = (cfgd.get('crops_out') or '').strip() or _chars_project_dirs(project)['crops']
+        crops_root = _chars_project_dirs(project)['crops']
         os.makedirs(crops_root, exist_ok=True)
         ana = _chars_stage_chars(cfgd)
         by_id = {c['id']: c for c in ana['clusters']}
@@ -6920,13 +6917,11 @@ async def index_page():
                 'datasets': datasets}
 
     def _chars_open_crops(cid):
-        """Open the character's crops folder in the file manager."""
-        root = ''
-        if state.crops_result and state.crops_result.get('crops_root'):
-            root = state.crops_result['crops_root']
-        elif state.chars_project_dir.strip():
-            root = _chars_project_dirs(state.chars_project_dir.strip())['crops']
-        folder = os.path.join(root, f'character_{int(cid):02d}') if root else ''
+        """Open the character's crops folder (<project>/crops/character_NN)."""
+        project = state.chars_project_dir.strip()
+        folder = ''
+        if project:
+            folder = os.path.join(_chars_project_dirs(project)['crops'], f'character_{int(cid):02d}')
         if folder and os.path.isdir(folder):
             open_folder_native(folder)
         else:
@@ -8063,9 +8058,6 @@ async def index_page():
             state.chars_clip_max = int(cfg.get('chars_clip_max', state.chars_clip_max))
             state.chars_crop_pad_pct = float(cfg.get('chars_crop_pad_pct', state.chars_crop_pad_pct))
             state.chars_crop_transparent = bool(cfg.get('chars_crop_transparent', state.chars_crop_transparent))
-            state.chars_crop_out_dir = str(cfg.get('chars_crop_out_dir', state.chars_crop_out_dir) or '')
-            if not state.chars_crop_out_dir and state.chars_project_dir.strip():
-                state.chars_crop_out_dir = os.path.join(state.chars_project_dir.strip(), 'crops')
             with ui.column().classes('w-[360px] shrink-0 bg-gray-900 rounded-xl border border-gray-800 shadow-lg flex flex-col overflow-hidden p-0 gap-0'):
                 with ui.row().classes('w-full p-4 pb-2 shrink-0 border-b border-gray-800 bg-gray-900 z-10'):
                     ui.label('Датасеты').classes('text-lg font-bold')
@@ -8145,12 +8137,6 @@ async def index_page():
                         chars_ctrans = ui.checkbox('Прозрачный фон', value=state.chars_crop_transparent)
                         chars_ctrans.bind_value(state, 'chars_crop_transparent')
                         chars_ctrans.tooltip('Сохранять PNG в RGBA: маска SAM становится альфа-каналом, фон прозрачный')
-                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
-                        chars_cout = ui.input('Папка выхода', value=state.chars_crop_out_dir).classes('flex-grow')
-                        chars_cout.bind_value(state, 'chars_crop_out_dir')
-                        chars_cout.tooltip('Куда класть крапы персонажей (подпапки character_NN). Пусто = <папка проекта>/crops')
-                        with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_cout))).props('flat round dense').tooltip('Папка выхода кропов')
                 with ui.row().classes('w-full p-4 pt-2 shrink-0 border-t border-gray-800 bg-gray-900 z-10 gap-2 items-center'):
                     ui.button('🎞 Кадры', on_click=lambda: _spawn(run_chars_stage_frames())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Извлечь/обновить кадры из видео в проекта/frames (интервал и окно выше)')
                     ui.button('🎭 Персонажи', on_click=lambda: _spawn(run_chars_stage_chars())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Найти уникальных персонажей по лицам — карточки появятся в галерее справа')
@@ -10137,8 +10123,9 @@ def _chars_cache_save(cache_dir, key, faces, face_nums):
     try:
         meta = {'key': key, 'faces': [
             {'path': p, 'bbox': [float(v) for v in bb], 'score': float(s),
-             'lm': lm, 'num': int(n)}
-            for (p, bb, s, _e, lm), n in zip(faces, face_nums)]}
+             'lm': lm, 'num': int(n),
+             'front': (float(fr) if fr is not None else None)}
+            for (p, bb, s, _e, lm, fr), n in zip(faces, face_nums)]}
         with open(os.path.join(cache_dir, 'faces.json'), 'w', encoding='utf-8') as fh:
             _json.dump(meta, fh, ensure_ascii=False)
         emb = np.array([f[3] for f in faces], dtype=np.float16)
@@ -10156,7 +10143,7 @@ def _chars_cache_try_load(cache_dir, key):
         if meta.get('key') != key:
             return None
         emb = np.load(os.path.join(cache_dir, 'faces.npz'))['emb'].astype(np.float32)
-        faces = [(f['path'], f['bbox'], f['score'], emb[i], f.get('lm'))
+        faces = [(f['path'], f['bbox'], f['score'], emb[i], f.get('lm'), f.get('front'))
                  for i, f in enumerate(meta['faces'])]
         nums = [f['num'] for f in meta['faces']]
         if len(faces) != int(emb.shape[0]):
@@ -10454,6 +10441,34 @@ def _api_analyze_for_params(params, frames_dir, project, video):
         frame_interval=float(params.get('interval') or 1.0))
 
 
+# Frontality threshold for the representative crop: frontality >= 0.5 corresponds
+# to a yaw magnitude <= 30 deg (clear profiles fall below).
+_CHARS_FRONTAL_THRESH = 0.5
+
+
+def _chars_face_frontality(lm):
+    """Frontality score 0..1 from the 5-point landmarks.
+
+    Yaw estimate from the eye line and nose offset: the nose is projected onto
+    the eye axis and its lateral drift (in eye-distance units) is converted to a
+    yaw magnitude via asin. Score = 1 - yaw/60, so 1.0 is perfectly frontal and
+    frontality >= 0.5 means yaw <= 30 deg. Returns None when landmarks are absent.
+    """
+    if lm is None or len(lm) < 10:
+        return None
+    le = np.array(lm[0:2], dtype=np.float64)
+    rg = np.array(lm[2:4], dtype=np.float64)
+    nose = np.array(lm[4:6], dtype=np.float64)
+    eye_vec = rg - le
+    eye_dist = float(np.linalg.norm(eye_vec)) + 1e-9
+    eye_unit = eye_vec / eye_dist
+    eye_mid = (le + rg) / 2
+    lateral = abs(float(np.dot(nose - eye_mid, eye_unit))) / eye_dist
+    lateral = min(1.0, lateral)
+    yaw_deg = math.degrees(math.asin(lateral))
+    return max(0.0, 1.0 - yaw_deg / 60.0)
+
+
 def _chars_face_quality(img_cache, path, bbox, lm):
     """Качество лица-кандидата: (площадь, резкость, фронтальность 0..1).
 
@@ -10530,13 +10545,13 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
     sample = files[::stride] if stride > 1 else files
 
     face_engine.load_model()
-    faces = []       # (path, bbox, det_score, embedding, landmarks)
+    faces = []       # (path, bbox, det_score, embedding, landmarks, frontality)
     face_nums = []   # номера кадров, параллельно faces
     cache_hit = False
     cached = _chars_cache_try_load(cache_dir, cache_key) if (cache_dir and cache_key) else None
     if cached is not None:
         cached_faces, cached_nums = cached
-        if all(os.path.exists(p) for p, _bb, _s, _e, _lm in cached_faces):
+        if all(os.path.exists(p) for p, _bb, _s, _e, _lm, _fr in cached_faces):
             faces = cached_faces
             face_nums = cached_nums
             cache_hit = True
@@ -10553,9 +10568,13 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
                 # (фильтр det_thresh — при кластеризации, чтобы кэш жил без него)
                 for f in face_engine.app.get(img_bgr):
                     if float(f.det_score) >= 0.05:
-                        lm = getattr(f, 'landmark', None)
-                        lm_list = [float(v) for v in lm.reshape(-1)] if lm is not None else None
-                        faces.append((p, f.bbox, float(f.det_score), f.embedding, lm_list))
+                        # 5-point landmarks live in kps (the landmark attr is None)
+                        lm = getattr(f, 'kps', None)
+                        if lm is None:
+                            lm = getattr(f, 'landmark', None)
+                        lm_list = [float(v) for v in np.asarray(lm).reshape(-1)] if lm is not None else None
+                        fr = _chars_face_frontality(lm_list)
+                        faces.append((p, f.bbox, float(f.det_score), f.embedding, lm_list, fr))
                         face_nums.append(_chars_frame_num(p) or (i + 1))
             except Exception as e:
                 state.add_log(f'[Датасеты] Кадр {os.path.basename(p)}: {e}')
@@ -10604,19 +10623,31 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
             area, sharp, front = _chars_face_quality(
                 img_cache, faces[j][0], faces[j][1],
                 faces[j][4] if len(faces[j]) > 4 else None)
-            quals.append((j, area, sharp, front))
+            fr = faces[j][5] if len(faces[j]) > 5 else None  # frontality (cache field)
+            quals.append((j, area, sharp, front, fr))
         areas = [q[1] for q in quals]
         sharps = [q[2] for q in quals]
         a_min, a_max = min(areas), max(areas)
         s_min, s_max = min(sharps), max(sharps)
 
         def _qscore(q):
-            _j, area, sharp, front = q
+            _j, area, sharp, front, _fr = q
             a_n = (area - a_min) / (a_max - a_min + 1e-9)
             s_n = (sharp - s_min) / (s_max - s_min + 1e-9)
             return 0.35 * a_n + 0.30 * s_n + 0.35 * front
 
-        best = max(quals, key=_qscore)[0]
+        def _area_sharp(q):
+            _j, area, sharp, _front, _fr = q
+            a_n = (area - a_min) / (a_max - a_min + 1e-9)
+            s_n = (sharp - s_min) / (s_max - s_min + 1e-9)
+            return a_n + s_n
+
+        # Frontal-first: prefer faces whose frontality clears the threshold
+        # (yaw <= ~30 deg); among them pick by area + sharpness. Clusters with no
+        # frontal face (or caches lacking the frontality field) fall back to the
+        # combined area+sharpness+frontality score.
+        frontal = [q for q in quals if q[4] is not None and q[4] >= _CHARS_FRONTAL_THRESH]
+        best = max(frontal, key=_area_sharp)[0] if frontal else max(quals, key=_qscore)[0]
         path, bbox, score, _emb = faces[best][0], faces[best][1], faces[best][2], faces[best][3]
         x1, y1, x2, y2 = [int(v) for v in bbox]
         crop_path = ''
