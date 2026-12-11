@@ -6893,6 +6893,7 @@ async def index_page():
         if not ff:
             ui.notify('ffmpeg не найден — укажите путь в панели', type='negative')
             return
+        _chars_save_settings()
         marker = _chars_marker_read(cfgd['project'])
         if marker and marker.get('video_hash') != _chars_video_fingerprint(cfgd['video']):
             _chars_show_switch_dialog(marker, cfgd)
@@ -6916,6 +6917,7 @@ async def index_page():
         cfgd = _chars_cfg()
         if not _chars_validate(cfgd, True, True):
             return
+        _chars_save_settings()
         state.is_processing = True
         search_engine.cancel_flag = False
         state.status_text = 'Датасеты: поиск персонажей...'
@@ -6941,6 +6943,7 @@ async def index_page():
         if not clusters:
             ui.notify('Выберите персонажей в галерее', type='warning')
             return
+        _chars_save_settings()
         state.is_processing = True
         search_engine.cancel_flag = False
         state.status_text = 'Датасеты: сборка датасетов...'
@@ -6967,6 +6970,7 @@ async def index_page():
         if not ff:
             ui.notify('ffmpeg не найден — укажите путь в панели', type='negative')
             return
+        _chars_save_settings()
         state.is_processing = True
         search_engine.cancel_flag = False
         state.status_text = 'Датасеты: нарезка клипов...'
@@ -7053,6 +7057,7 @@ async def index_page():
                     state.chars_project_dir = newp
                     if state.chars_project_input is not None:
                         state.chars_project_input.value = newp
+                    _chars_save_settings()
                     state.add_log(f'[Датасеты] Папка проекта переключена на «{newp}»')
                     dlg.close()
                     _spawn(run_chars_stage_frames())
