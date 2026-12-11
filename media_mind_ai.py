@@ -6856,8 +6856,8 @@ async def index_page():
             frames_dir, cfgd['eps'], cfgd['min_samples'], cfgd['det_thresh'], 0,
             dirs['crops'], stride=cfgd['stride'],
             cache_dir=cfgd['project'] if cfgd['use_cache'] else None,
-            cache_key=_chars_cache_key(cfgd['video'], cfgd['interval'],
-                                       cfgd['det_thresh'], cfgd['stride']),
+            cache_key=_chars_cache_key(cfgd['video'], cfgd['interval'], cfgd['stride'],
+                                       cfgd['range_start'], cfgd['range_end'], 0),
             frame_offset=float(cfgd['range_start'] or 0),
             frame_interval=cfgd['interval'])
 
@@ -10005,18 +10005,24 @@ def _chars_clear_dir(path):
     return n
 
 
-def _chars_cache_key(video, interval, det_thresh, stride):
+def _chars_cache_key(video, interval, stride, range_start='', range_end='', max_frames=0):
     return {'video_hash': _chars_video_fingerprint(video), 'interval': float(interval),
-            'det_thresh': float(det_thresh), 'stride': int(stride)}
+            'stride': int(stride), 'range_start': str(range_start or ''),
+            'range_end': str(range_end or ''), 'max_frames': int(max_frames or 0)}
 
 
 def _chars_cache_save(cache_dir, key, faces, face_nums):
-    """Кэш детекции: faces.json (записи) + faces.npz (эмбеддинги float16)."""
+    """Кэш детекции: faces.json (записи) + faces.npz (эмбеддинги float16).
+
+    Хранит ВСЕ обнаруженные лица (фильтр det_thresh — при кластеризации),
+    чтобы смена eps/det_thresh не сбрасывала кэш.
+    """
     import json as _json
     try:
         meta = {'key': key, 'faces': [
-            {'path': p, 'bbox': [float(v) for v in bb], 'score': float(s), 'num': int(n)}
-            for (p, bb, s, _e), n in zip(faces, face_nums)]}
+            {'path': p, 'bbox': [float(v) for v in bb], 'score': float(s),
+             'lm': lm, 'num': int(n)}
+            for (p, bb, s, _e, lm), n in zip(faces, face_nums)]}
         with open(os.path.join(cache_dir, 'faces.json'), 'w', encoding='utf-8') as fh:
             _json.dump(meta, fh, ensure_ascii=False)
         emb = np.array([f[3] for f in faces], dtype=np.float16)
@@ -10034,7 +10040,7 @@ def _chars_cache_try_load(cache_dir, key):
         if meta.get('key') != key:
             return None
         emb = np.load(os.path.join(cache_dir, 'faces.npz'))['emb'].astype(np.float32)
-        faces = [(f['path'], f['bbox'], f['score'], emb[i])
+        faces = [(f['path'], f['bbox'], f['score'], emb[i], f.get('lm'))
                  for i, f in enumerate(meta['faces'])]
         nums = [f['num'] for f in meta['faces']]
         if len(faces) != int(emb.shape[0]):
@@ -10263,8 +10269,9 @@ def _api_analyze_for_params(params, frames_dir, project, video):
     """_api_characters_analyze с настройками из параметров API-запроса."""
     stride = max(1, int(params.get('stride') or 1))
     cache_dir = project if params.get('use_cache', True) and project else None
-    cache_key = _chars_cache_key(video, params.get('interval', 1.0),
-                                 params['det_thresh'], stride) if video else None
+    cache_key = _chars_cache_key(video, params.get('interval', 1.0), stride,
+                                 params.get('range_start') or '', params.get('range_end') or '',
+                                 params.get('max_frames') or 0) if video else None
     crops_dir = params.get('crops_dir')
     if not crops_dir:
         crops_dir = os.path.join(_chars_project_dirs(project)['crops']) if project else \
@@ -10275,6 +10282,56 @@ def _api_analyze_for_params(params, frames_dir, project, video):
         stride=stride, cache_dir=cache_dir, cache_key=cache_key,
         frame_offset=float(params.get('range_start') or 0),
         frame_interval=float(params.get('interval') or 1.0))
+
+
+def _chars_face_quality(img_cache, path, bbox, lm):
+    """Качество лица-кандидата: (площадь, резкость, фронтальность 0..1).
+
+    img_cache — словарь path->открытое CHG-изображение (кэш на весь прогон).
+    Фронтальность — по 5 точкам landmark (глаза, нос, уголки рта):
+    рассогласование носа между глаз (yaw), положение носа по вертикали
+    (pitch), наклон линии глаз (roll).
+    """
+    area = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+    sharp = 0.0
+    front = 0.5
+    img = img_cache.get(path)
+    if img is None:
+        try:
+            img = Image.open(path).convert('L')
+        except Exception:
+            img = None
+        img_cache[path] = img
+    if img is not None:
+        x1 = max(0, int(bbox[0])); y1 = max(0, int(bbox[1]))
+        x2 = min(img.width, int(bbox[2])); y2 = min(img.height, int(bbox[3]))
+        if x2 > x1 + 3 and y2 > y1 + 3:
+            crop = img.crop((x1, y1, x2, y2))
+            crop = crop.resize((max(8, crop.width * 128 // max(1, crop.height)), 128))
+            arr = np.asarray(crop, dtype=np.float32)
+            lap = (arr[1:-1, 1:-1] * 4 - arr[:-2, 1:-1] - arr[2:, 1:-1]
+                   - arr[1:-1, :-2] - arr[1:-1, 2:])
+            sharp = float(lap.var())
+    if lm is not None and len(lm) >= 10:
+        le = np.array(lm[0:2], dtype=np.float64)
+        rg = np.array(lm[2:4], dtype=np.float64)
+        nose = np.array(lm[4:6], dtype=np.float64)
+        ml = np.array(lm[6:8], dtype=np.float64)
+        mr = np.array(lm[8:10], dtype=np.float64)
+        eye_vec = rg - le
+        eye_dist = float(np.linalg.norm(eye_vec)) + 1e-9
+        eye_mid = (le + rg) / 2
+        nose_rel = (nose - eye_mid) / eye_dist
+        mouth_mid = (ml + mr) / 2
+        mouth_rel = (mouth_mid - eye_mid) / eye_dist
+        yaw = abs(nose_rel[0])
+        pitch_dev = abs(nose_rel[1] - 0.45)
+        roll = abs(float(np.arctan2(eye_vec[1], eye_vec[0])))
+        roll = min(roll, np.pi - roll)
+        front = (max(0.0, 1 - yaw / 0.5) *
+                 max(0.0, 1 - pitch_dev / 0.6) *
+                 max(0.0, 1 - roll / 0.6))
+    return area, sharp, front
 
 
 def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames,
@@ -10303,13 +10360,13 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
     sample = files[::stride] if stride > 1 else files
 
     face_engine.load_model()
-    faces = []       # (path, bbox, det_score, embedding)
+    faces = []       # (path, bbox, det_score, embedding, landmarks)
     face_nums = []   # номера кадров, параллельно faces
     cache_hit = False
     cached = _chars_cache_try_load(cache_dir, cache_key) if (cache_dir and cache_key) else None
     if cached is not None:
         cached_faces, cached_nums = cached
-        if all(os.path.exists(p) for p, _bb, _s, _e in cached_faces):
+        if all(os.path.exists(p) for p, _bb, _s, _e, _lm in cached_faces):
             faces = cached_faces
             face_nums = cached_nums
             cache_hit = True
@@ -10322,10 +10379,13 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
                 img_bgr = face_engine._prep_image_bgr(p)
                 if img_bgr is None:
                     continue
-                # insightface 0.7.3: get() без det_thresh — фильтруем по det_score сами
+                # insightface 0.7.3: get() без det_thresh — сохраняем ВСЕ лица
+                # (фильтр det_thresh — при кластеризации, чтобы кэш жил без него)
                 for f in face_engine.app.get(img_bgr):
-                    if float(f.det_score) >= det_thresh:
-                        faces.append((p, f.bbox, float(f.det_score), f.embedding))
+                    if float(f.det_score) >= 0.05:
+                        lm = getattr(f, 'landmark', None)
+                        lm_list = [float(v) for v in lm.reshape(-1)] if lm is not None else None
+                        faces.append((p, f.bbox, float(f.det_score), f.embedding, lm_list))
                         face_nums.append(_chars_frame_num(p) or (i + 1))
             except Exception as e:
                 state.add_log(f'[Датасеты] Кадр {os.path.basename(p)}: {e}')
@@ -10336,6 +10396,13 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
 
     if not faces:
         raise Exception('Лица не найдены ни в одном кадре')
+    # Фильтр по уверенности детекции — здесь, а не при детекции:
+    # смена det_thresh не сбрасывает кэш детекции
+    keep = [i for i, f in enumerate(faces) if f[2] >= det_thresh]
+    if not keep:
+        raise Exception(f'Ни одного лица с уверенностью >= {det_thresh}')
+    faces = [faces[i] for i in keep]
+    face_nums = [face_nums[i] for i in keep]
 
     X = np.array([f[3] for f in faces], dtype=np.float32)
     X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-12)
@@ -10355,11 +10422,31 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
         os.makedirs(crops_dir, exist_ok=True)
     out_clusters = []
     ordered = sorted(clusters.items(), key=lambda kv: -len(kv[1]))
+    img_cache = {}   # path -> CHG image (open-file cache for the whole run)
     for cid, members in ordered:
-        # представитель кластера — самое крупное лицо (по площади bbox)
-        best = max(members, key=lambda j: max(0, faces[j][1][2] - faces[j][1][0])
-                   * max(0, faces[j][1][3] - faces[j][1][1]))
-        path, bbox, score, _emb = faces[best]
+        # Predstavitel — luchshij obrazets: krupnoe + rezkoe + frontalnoe lico
+        cand = sorted(members,
+                      key=lambda j: -((faces[j][1][2] - faces[j][1][0]) *
+                                      (faces[j][1][3] - faces[j][1][1])))[:50]
+        quals = []
+        for j in cand:
+            area, sharp, front = _chars_face_quality(
+                img_cache, faces[j][0], faces[j][1],
+                faces[j][4] if len(faces[j]) > 4 else None)
+            quals.append((j, area, sharp, front))
+        areas = [q[1] for q in quals]
+        sharps = [q[2] for q in quals]
+        a_min, a_max = min(areas), max(areas)
+        s_min, s_max = min(sharps), max(sharps)
+
+        def _qscore(q):
+            _j, area, sharp, front = q
+            a_n = (area - a_min) / (a_max - a_min + 1e-9)
+            s_n = (sharp - s_min) / (s_max - s_min + 1e-9)
+            return 0.35 * a_n + 0.30 * s_n + 0.35 * front
+
+        best = max(quals, key=_qscore)[0]
+        path, bbox, score, _emb = faces[best][0], faces[best][1], faces[best][2], faces[best][3]
         x1, y1, x2, y2 = [int(v) for v in bbox]
         crop_path = ''
         if save_crops and crops_dir:

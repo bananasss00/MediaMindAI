@@ -336,7 +336,7 @@ is never copied or moved):
 ```
 <project>/
   frames/            # video frames (interval from settings, default 1 s)
-  crops/             # one representative crop per character (char_NN_from_frame_X.jpg)
+  crops/             # best sample crop per character (large + sharp + frontal)
   faces.json         # detection cache: video fingerprint + face metadata
   faces.npz          # detection cache: embedding matrix
   datasets/          # per-character frame datasets (character_NN/)
@@ -346,7 +346,9 @@ is never copied or moved):
 
 - **Detection cache** is the key optimization for hour-long films: re-running
   the same params does not re-compute faces (fractions of a second instead of
-  tens of seconds). Key = video fingerprint + params (interval, det_thresh, stride).
+  tens of seconds). Key = video fingerprint + interval + stride + range +
+  max_frames. `eps` / `min_samples` / `det_thresh` do NOT invalidate the cache —
+  the det_thresh filter runs at clustering time, so changing them is instant.
 - **`.project.json` marker** is written after frame extraction (UI and API).
   The UI pipeline compares it with the selected video: when the video changes
   for the same folder it asks «Новая папка для этого видео / Очистить и
@@ -529,8 +531,10 @@ print(get("/api/dupes/results?per_page=5"))
 - **Thumbnails/media** for agent-side viewing: `GET /thumb/<urlencoded path>`
   (300x300 jpg) and `GET /media/<urlencoded path>` (original file).
 - **Project marker and cache:** frame extraction writes `.project.json`
-  (video fingerprint + params). Re-running the same video/params reuses
-  `faces.json`/`faces.npz` (`cache_hit: true`); a different video invalidates
+  (video fingerprint + params). Re-running the same video/interval/stride/range
+  reuses `faces.json`/`faces.npz` (`cache_hit: true`); `eps`/`min_samples`/
+  `det_thresh` never invalidate the cache (filter runs at clustering time);
+  a different video invalidates
   the cache and the frames folder is cleared before re-extraction. One project
   folder = one video — the UI asks for confirmation before mixing videos.
 - **Refreshable galleries must stay synchronous:** `characters_gallery_ui`
