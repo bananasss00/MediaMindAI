@@ -11261,7 +11261,8 @@ def _api_crops_cut_worker(task, params):
                                       float(params.get('pad_ratio', 0.05)),
                                       bool(params.get('transparent_bg', False)))
         # Representative previews: ONLY for selected characters, written as
-        # <crops_root>/character_NN_preview.png (crop file bytes copied as-is).
+        # <crops_root>/character_NN_preview.png — the source crop (JPEG) is
+        # re-encoded into a real PNG via PIL so Explorer can render it.
         # The double-extension character_NN_from_*.jpg.jpg files written into
         # the root by the analysis step are removed for every cluster, so the
         # root keeps nothing for unselected clusters.
@@ -11271,8 +11272,13 @@ def _api_crops_cut_worker(task, params):
             if not src or not os.path.isfile(src):
                 continue
             if c['id'] in selected_ids:
-                shutil.copyfile(src, os.path.join(
-                    crops_root, f"character_{c['id']:02d}_preview.png"))
+                prev = os.path.join(crops_root, f"character_{c['id']:02d}_preview.png")
+                try:
+                    with Image.open(src) as im:
+                        im.save(prev, format='PNG')
+                except Exception as e:
+                    state.add_log(f'[Датасеты] ⚠ Preview re-encode {prev}: {e}')
+                    shutil.copyfile(src, prev)
             try:
                 os.remove(src)
             except OSError:
