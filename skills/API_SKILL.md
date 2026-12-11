@@ -212,7 +212,7 @@ Two modes:
   "use_cache": true,
   "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
   "max_frames": 0,
   "crops_dir": null,
   "wait": true,
@@ -226,20 +226,26 @@ Two modes:
 - `stride` — detect every Nth frame (1 = all; 3–5 for a fast pass over an
   hour-long film).
 - `use_cache` — reuse `faces.json`/`faces.npz` when the video fingerprint
-  (path+size+mtime) and detection params match (`cache_hit: true` in response).
+  (path+size+mtime), interval, stride and range match (`cache_hit: true` in
+  response). `eps` / `min_samples` / `det_thresh` never invalidate the cache —
+  the det_thresh filter runs at clustering time, so changing them re-clusters
+  from cache in seconds.
 - `eps` — DBSCAN cosine distance, the «same person» threshold. InsightFace
   standard same-person band is ~0.5–0.64; **dark/bloodied/dirty footage needs
   0.6–0.7** or one character splits into several clusters.
 - `min_samples` — minimum faces per cluster to count as a character (2 = a face
   seen at least twice; singletons become noise).
-- `det_thresh` — face detection confidence filter (applied on `det_score`).
+- `det_thresh` — face detection confidence filter (applied on `det_score` at
+  clustering time; changing it does not re-run detection).
 - `max_frames` — 0 = process all.
-- `crops_dir` — where to save one representative face crop per character
-  (default `<project>/crops` or `<dir>_characters`).
+- `crops_dir` — where to save the best-sample face crop per character
+  (large + sharp + frontal; default `<project>/crops` or `<dir>_characters`).
 - Response `characters_result`: `{frames_processed, faces_found, characters,
   noise_faces, eps, min_samples, crops_dir, cache_hit, clusters[]}`; each cluster:
-  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
-  (`all_frames` = every frame where the character's face was detected).
+  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], best_first[], crop}`
+  (`all_frames` = every frame where the character's face was detected;
+  `best_first` = the same frames ordered by descending similarity to the
+  cluster centroid).
 
 #### `GET /api/characters/results` — last characters run (same payload, cached)
 
@@ -259,9 +265,10 @@ just the first 10).
   "range_end": null,
   "stride": 1,
   "use_cache": true,
-  "eps": 0.7,
+  "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
+  "sort_by_similarity": true,
   "crops_dir": null,
   "dest_root": "A:\\video\\movie_project\\datasets",
   "select_crops": ["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
@@ -303,9 +310,9 @@ on both sides and cut from the video with ffmpeg.
   "interval": 1.0,
   "range_start": null,
   "range_end": null,
-  "eps": 0.7,
+  "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
   "stride": 1,
   "use_cache": true,
   "select_ids": [2, 3],
@@ -367,7 +374,10 @@ is never copied or moved):
   обработать здесь / Отмена» so datasets/clips of different videos never mix.
 - **Stages are buttons, not checkboxes** (UI): panel «🎞 Кадры» и «🎭 Персонажи»;
   галерея «📦 Датасеты», «🎬 Нарезать клипы», «🔗 Склеить» — работают по
-  отмеченным персонажам. Кэш детекции всегда включён; автосклейки в клипах нет.
+  отмеченным персонажам; в шапке галереи — чекбокс «По сходству»
+  (`state.chars_ds_sort_similarity`, по умолчанию включён — кадры датасета
+  сортируются по сходству к центройду с ранговыми префиксами). Кэш детекции
+  всегда включён; автосклейки в клипах нет.
 
 ### 3.4 Face search (tab «Поиск по лицу»)
 
@@ -460,14 +470,15 @@ curl -X POST http://127.0.0.1:8190/api/cluster/apply -H "Content-Type: applicati
 # One call does everything: extract frames (1/s) + detect + cluster, cached
 curl -X POST http://127.0.0.1:8190/api/characters/count -H "Content-Type: application/json" \
      -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
-          "interval":1.0,"eps":0.7,"min_samples":2,"use_cache":true,"wait":true,"timeout":1800}'
+          "interval":1.0,"eps":0.5,"min_samples":2,"use_cache":true,"wait":true,"timeout":1800}'
 
 # Re-run with the same params -> cache_hit: true, fractions of a second
 ```
 
 `characters` in the response = number of distinct characters; `clusters[]` gives
-each character's face count, time range and a representative crop for visual
-verification. Singletons that match nothing land in `noise_faces`.
+each character's face count, time range and a best-sample crop (large + sharp +
+frontal) for visual verification. Singletons that match nothing land in
+`noise_faces`.
 For an hour-long film add `"stride": 3` (detect every 3rd frame) and/or
 `range_start`/`range_end` to limit the window; frames-only extraction is
 available via `POST /api/pipeline/frames`.
@@ -478,12 +489,12 @@ available via `POST /api/pipeline/frames`.
 # Datasets for two specific characters (cached detection -> instant)
 curl -X POST http://127.0.0.1:8190/api/characters/dataset -H "Content-Type: application/json" \
      -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
-          "eps":0.7,"select_ids":[2,3],"do_copy":true,"wait":true,"timeout":600}'
+          "eps":0.5,"select_ids":[2,3],"do_copy":true,"wait":true,"timeout":600}'
 
 # Clips for the same characters, each character stitched into one file
 curl -X POST http://127.0.0.1:8190/api/clips/cut -H "Content-Type: application/json" \
      -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
-          "eps":0.7,"select_ids":[2,3],"clip_gap_sec":2.0,"concat":true,"wait":true,"timeout":900}'
+          "eps":0.5,"select_ids":[2,3],"clip_gap_sec":2.0,"concat":true,"wait":true,"timeout":900}'
 
 # Face search over a folder using a full reference photo
 curl -X POST http://127.0.0.1:8190/api/face/search -H "Content-Type: application/json" \
@@ -492,7 +503,7 @@ curl -X POST http://127.0.0.1:8190/api/face/search -H "Content-Type: application
 ```
 
 Select characters by crop path (matched on the `from_frame_NNNN` source frame),
-by cluster `id`, or `select_all`. Note: two clusters whose representative crop
+by cluster `id`, or `select_all`. Note: two clusters whose best-sample crop
 comes from the same frame will both match one crop path — check the response
 `datasets[]` and drop extras if you asked for fewer characters.
 

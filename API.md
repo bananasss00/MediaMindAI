@@ -104,7 +104,7 @@ DBSCAN по косинусной дистанции. Один кластер = �
   "use_cache": true,
   "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
   "max_frames": 0,
   "crops_dir": null,
   "wait": true,
@@ -127,12 +127,13 @@ DBSCAN по косинусной дистанции. Один кластер = �
   персонаж дробится на несколько кластеров.
 - `min_samples` — минимум лиц в кластере (2 = лицо видно минимум дважды;
   одиночные лица уходят в `noise_faces`).
-- `crops_dir` — куда класть крап-представителя каждого персонажа
-  (по умолчанию `<проект>/crops` или `<dir>_characters`).
+- `crops_dir` — куда класть лучший образец лица каждого персонажа
+  (крупный + резкий + фронтальный; по умолчанию `<проект>/crops` или `<dir>_characters`).
 - `Ответ` `characters_result`: `{frames_processed, faces_found, characters,
   noise_faces, eps, min_samples, crops_dir, cache_hit, clusters[]}`; кластер:
-  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
-  (`all_frames` — полный список кадров, где встречалось лицо персонажа).
+  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], best_first[], crop}`
+  (`all_frames` — полный список кадров, где встречалось лицо персонажа;
+  `best_first` — те же кадры по убыванию сходства к центройду кластера).
 
 ### `POST /api/pipeline/frames` — извлечь кадры видео
 Извлекает кадры видео в `project_dir/frames` с заданным интервалом.
@@ -173,9 +174,10 @@ DBSCAN по косинусной дистанции. Один кластер = �
   "range_end": null,
   "stride": 1,
   "use_cache": true,
-  "eps": 0.7,
+  "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
+  "sort_by_similarity": true,
   "crops_dir": null,
   "dest_root": "A:\\видео\\фильм_проект\\datasets",
   "select_crops": ["A:\\...\\character_04_from_frame_0147.jpg.jpg"],
@@ -213,9 +215,9 @@ DBSCAN по косинусной дистанции. Один кластер = �
   "interval": 1.0,
   "range_start": null,
   "range_end": null,
-  "eps": 0.7,
+  "eps": 0.5,
   "min_samples": 2,
-  "det_thresh": 0.5,
+  "det_thresh": 0.7,
   "stride": 1,
   "use_cache": true,
   "select_ids": [2, 3],
