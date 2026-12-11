@@ -4385,6 +4385,20 @@ class AppState:
         self.nsfw_res_filter = 'Все'
         self.face_res_filter = 'Все'
         self.tags_res_filter = 'Все'
+
+        # --- Вкладка «Персонажи»: уникальные персонажи / датасеты / клипы ---
+        self.characters_result = []      # кластеры из _api_characters_analyze
+        self.sel_characters = {}         # str(cluster_id) -> bool
+        self.chars_page = 1
+        self.chars_base_dir = ""
+        self.chars_crops_dir = ""
+        self.chars_video = ""
+        self.chars_datasets_dir = ""
+        self.chars_clips_dir = ""
+        self.chars_ffmpeg = ""
+        self.chars_eps = 0.7
+        self.chars_min_samples = 2
+        self.chars_det_thresh = 0.5
         
         self.viewer_open = False
         self.viewer_items =[]
@@ -5484,6 +5498,7 @@ async def index_page():
             tab_aesthetic = ui.tab('Aesthetic', label='Оценка Эстетики', icon='star')
             tab_nsfw = ui.tab('NSFW', label='NSFW Детектор', icon='visibility_off')
             tab_face = ui.tab('Face', label='Поиск по лицу', icon='face')
+            tab_chars = ui.tab('Chars', label='Персонажи', icon='person_search')
             tab_tags = ui.tab('Tags', label='Danbooru Теги', icon='label')
             tab_dupes = ui.tab('Dupes', label='Дубликаты', icon='content_copy')
             tab_cluster = ui.tab('Cluster', label='AI Сортировка', icon='auto_awesome_mosaic')
@@ -5986,6 +6001,7 @@ async def index_page():
         elif tab_name == 'aes': aesthetic_gallery_ui.refresh()
         elif tab_name == 'nsfw': nsfw_gallery_ui.refresh()
         elif tab_name == 'face': face_gallery_ui.refresh()
+        elif tab_name == 'chars': characters_gallery_ui.refresh()
         elif tab_name == 'tags': tags_gallery_ui.refresh()
         elif tab_name == 'dupes': dupes_gallery_ui.refresh()
         elif tab_name == 'cluster': cluster_gallery_ui.refresh()
@@ -6752,6 +6768,306 @@ async def index_page():
                             ui.label(os.path.basename(path)).classes('text-xs text-gray-400 px-2 pb-2 truncate w-full').tooltip(path)
 
             ui.button(icon='keyboard_arrow_up', on_click=lambda: _fire_js(f'document.getElementById("{scroll_id}").scrollTo({{top: 0, behavior: "smooth"}})')).props('round color=teal-800').classes('absolute bottom-6 right-6 z-50 shadow-lg').tooltip('Наверх')
+
+    # --- КОМПОНЕНТ «ПЕРСОНАЖИ»: уникальные персонажи / датасеты / клипы ---
+    def _chars_selected_clusters():
+        sel = state.sel_characters
+        return [c for c in state.characters_result if sel.get(str(c['id']))]
+
+    def _chars_set_all(value):
+        for k in list(state.sel_characters):
+            state.sel_characters[k] = value
+        characters_gallery_ui.refresh()
+
+    def _chars_ffmpeg_path():
+        p = state.chars_ffmpeg.strip()
+        if p and os.path.isfile(p):
+            return p
+        w = shutil.which('ffmpeg')
+        if w:
+            return w
+        for cand in (r'D:\Programs\Portable\yt-dlp\ffmpeg.exe', r'C:\ffmpeg\bin\ffmpeg.exe'):
+            if os.path.isfile(cand):
+                return cand
+        return ''
+
+    def _chars_frame_num(path):
+        import re as _re
+        m = _re.search(r'(\d+)', os.path.splitext(os.path.basename(path))[0])
+        return int(m.group(1)) if m else None
+
+    def _chars_runs(frames):
+        # Группирует кадры в непрерывные отрезки по номеру кадра -> [(start, end, [paths])]
+        pairs = sorted(((_chars_frame_num(f), f) for f in frames if _chars_frame_num(f) is not None),
+                       key=lambda x: x[0])
+        runs = []
+        for n, f in pairs:
+            if runs and n == runs[-1][1] + 1:
+                runs[-1][1] = n
+                runs[-1][2].append(f)
+            else:
+                runs.append([n, n, [f]])
+        return [(a, b, fs) for a, b, fs in runs]
+
+    _chars_encoders = [
+        ['-c:v', 'h264_nvenc', '-cq', '20', '-preset', 'p5'],
+        ['-c:v', 'libx264', '-crf', '20', '-preset', 'veryfast'],
+        ['-c:v', 'libopenh264'],
+    ]
+    _chars_encoder_idx = [0]
+
+    def _chars_ffmpeg_cut(ff, video, start, dur, out):
+        last_err = ''
+        for i in range(_chars_encoder_idx[0], len(_chars_encoders)):
+            enc = _chars_encoders[i]
+            cmd = [ff, '-ss', str(start), '-i', video, '-t', str(dur)] + enc + \
+                  ['-c:a', 'aac', '-b:a', '128k', out, '-y', '-loglevel', 'error']
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                _chars_encoder_idx[0] = i
+                return True, ''
+            last_err = r.stderr.strip()
+            if 'encoder' not in last_err.lower():
+                return False, last_err
+        return False, last_err or 'нет подходящего кодировщика'
+
+    def _chars_datasets_worker(clusters, dest_root):
+        total = 0
+        for c in clusters:
+            sub = os.path.join(dest_root, f"character_{c['id']:02d}")
+            os.makedirs(sub, exist_ok=True)
+            for fp in c['all_frames']:
+                shutil.copy2(fp, os.path.join(sub, os.path.basename(fp)))
+                total += 1
+            state.add_log(f"[Персонажи] Датасет character_{c['id']:02d}: {len(c['all_frames'])} кадров -> {sub}")
+        state.add_log(f"[Персонажи] ✅ Датасеты собраны: {len(clusters)} перс., {total} кадров -> {dest_root}")
+        return total
+
+    def _chars_clips_worker(clusters, video, clips_root, ff):
+        made = 0
+        for c in clusters:
+            label = f"character_{c['id']:02d}"
+            sub = os.path.join(clips_root, label)
+            os.makedirs(sub, exist_ok=True)
+            runs = _chars_runs(c['all_frames'])
+            for k, (a, b, fs) in enumerate(runs, 1):
+                if search_engine.cancel_flag:
+                    state.add_log('[Персонажи] Клипы: отменено пользователем')
+                    return made
+                start = a - 1
+                dur = b - a + 1
+                out = os.path.join(sub, f'part{k}.mp4')
+                state.status_text = f'Клипы: {label} part{k} [{start}..{start + dur}s]'
+                ok, err = _chars_ffmpeg_cut(ff, video, start, dur, out)
+                if ok:
+                    made += 1
+                    state.add_log(f'[Персонажи] ✂ {label}/part{k}.mp4 [{start}..{start + dur}s]')
+                else:
+                    state.add_log(f'[Персонажи] ❌ {label}/part{k}: {err[:200]}')
+        state.add_log(f'[Персонажи] ✅ Клипы нарезаны: {made} -> {clips_root}')
+        return made
+
+    def _chars_concat_worker(clusters, clips_root, ff):
+        done = 0
+        for c in clusters:
+            label = f"character_{c['id']:02d}"
+            sub = os.path.join(clips_root, label)
+            if not os.path.isdir(sub):
+                continue
+            full = f'{label}_full.mp4'
+            parts = sorted(f for f in os.listdir(sub)
+                           if f.lower().endswith('.mp4') and f != full)
+            if len(parts) < 2:
+                continue
+            listfile = os.path.join(sub, '_concat.txt')
+            with open(listfile, 'w', encoding='utf-8') as fh:
+                for p in parts:
+                    fh.write("file '" + os.path.join(sub, p).replace("'", "'\\''") + "'\n")
+            out = os.path.join(sub, full)
+            r = subprocess.run([ff, '-f', 'concat', '-safe', '0', '-i', listfile,
+                                '-c', 'copy', out, '-y', '-loglevel', 'error'],
+                               capture_output=True, text=True)
+            try:
+                os.remove(listfile)
+            except OSError:
+                pass
+            if r.returncode == 0:
+                done += 1
+                state.add_log(f'[Персонажи] 🔗 Склеен {label}: {len(parts)} частей -> {out}')
+            else:
+                state.add_log(f'[Персонажи] ❌ Склейка {label}: {r.stderr.strip()[:200]}')
+        state.add_log(f'[Персонажи] ✅ Склейка: {done} файл(ов)')
+        return done
+
+    async def run_characters_find():
+        frames_dir = state.chars_base_dir.strip()
+        if not frames_dir or not os.path.isdir(frames_dir):
+            ui.notify('Укажите существующую папку с кадрами', type='warning'); return
+        crops = state.chars_crops_dir.strip() or (frames_dir.rstrip('\\/') + '_characters')
+        state.is_processing = True
+        search_engine.cancel_flag = False
+        state.status_text = 'Персонажи: поиск...'
+        try:
+            save_config({'chars_eps': state.chars_eps, 'chars_min_samples': state.chars_min_samples,
+                         'chars_det_thresh': state.chars_det_thresh, 'chars_dir': frames_dir,
+                         'chars_crops_dir': crops, 'chars_video': state.chars_video,
+                         'chars_datasets_dir': state.chars_datasets_dir,
+                         'chars_clips_dir': state.chars_clips_dir,
+                         'ffmpeg_path': state.chars_ffmpeg})
+            ana = await run.io_bound(_api_characters_analyze, frames_dir,
+                                     float(state.chars_eps), int(state.chars_min_samples),
+                                     float(state.chars_det_thresh), 0, crops)
+            state.characters_result = ana['clusters']
+            state.sel_characters = {str(c['id']): False for c in ana['clusters']}
+            state.chars_crops_dir = crops
+            state.add_log(f"[Персонажи] ✅ Найдено персонажей: {len(ana['clusters'])} "
+                          f"(лиц {len(ana['faces'])}, шум {ana['noise']})")
+            ui.notify(f'Персонажей: {len(ana["clusters"])}', type='positive')
+        except Exception as e:
+            state.add_log(f'[Персонажи] ❌ Ошибка: {e}')
+            ui.notify(f'Ошибка: {e}', type='negative')
+        finally:
+            state.is_processing = False
+            state.progress = 1.0
+            state.status_text = 'Готово'
+            characters_gallery_ui.refresh()
+
+    async def run_characters_datasets():
+        clusters = _chars_selected_clusters()
+        if not clusters:
+            ui.notify('Выберите персонажей', type='warning'); return
+        dest_root = state.chars_datasets_dir.strip()
+        if not dest_root:
+            ui.notify('Укажите папку для датасетов', type='warning'); return
+        state.is_processing = True
+        try:
+            total = await run.io_bound(_chars_datasets_worker, clusters, dest_root)
+            ui.notify(f'Датасеты: {len(clusters)} перс., {total} кадров', type='positive')
+        except Exception as e:
+            ui.notify(f'Ошибка датасетов: {e}', type='negative')
+        finally:
+            state.is_processing = False
+            state.progress = 1.0
+            state.status_text = 'Готово'
+            characters_gallery_ui.refresh()
+
+    async def run_characters_clips():
+        clusters = _chars_selected_clusters()
+        if not clusters:
+            ui.notify('Выберите персонажей', type='warning'); return
+        video = state.chars_video.strip()
+        if not video or not os.path.isfile(video):
+            ui.notify('Укажите исходное видео', type='warning'); return
+        clips_root = state.chars_clips_dir.strip()
+        if not clips_root:
+            ui.notify('Укажите папку для клипов', type='warning'); return
+        ff = _chars_ffmpeg_path()
+        if not ff:
+            ui.notify('ffmpeg не найден — укажите путь в панели', type='negative'); return
+        state.is_processing = True
+        search_engine.cancel_flag = False
+        try:
+            made = await run.io_bound(_chars_clips_worker, clusters, video, clips_root, ff)
+            ui.notify(f'Клипы: {made}', type='positive')
+        except Exception as e:
+            ui.notify(f'Ошибка клипов: {e}', type='negative')
+        finally:
+            state.is_processing = False
+            state.progress = 1.0
+            state.status_text = 'Готово'
+            characters_gallery_ui.refresh()
+
+    async def run_characters_concat():
+        clusters = _chars_selected_clusters()
+        if not clusters:
+            ui.notify('Выберите персонажей', type='warning'); return
+        clips_root = state.chars_clips_dir.strip()
+        if not clips_root:
+            ui.notify('Укажите папку для клипов', type='warning'); return
+        ff = _chars_ffmpeg_path()
+        if not ff:
+            ui.notify('ffmpeg не найден', type='negative'); return
+        state.is_processing = True
+        try:
+            done = await run.io_bound(_chars_concat_worker, clusters, clips_root, ff)
+            ui.notify(f'Склеено: {done}', type='positive')
+        except Exception as e:
+            ui.notify(f'Ошибка склейки: {e}', type='negative')
+        finally:
+            state.is_processing = False
+            state.progress = 1.0
+            state.status_text = 'Готово'
+            characters_gallery_ui.refresh()
+
+    def pick_video_file_native():
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk(); root.attributes('-topmost', True); root.withdraw()
+        f = filedialog.askopenfilename(filetypes=[("Video", "*.mp4 *.mkv *.webm *.mov *.avi *.m4v")])
+        root.destroy(); return f
+
+    async def pick_video_file(inp):
+        f = await run.io_bound(pick_video_file_native)
+        if f: inp.value = f
+
+    def pick_ffmpeg_file_native():
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk(); root.attributes('-topmost', True); root.withdraw()
+        f = filedialog.askopenfilename(filetypes=[("ffmpeg", "ffmpeg.exe"), ("Все файлы", "*.*")])
+        root.destroy(); return f
+
+    async def pick_ffmpeg_file(inp):
+        f = await run.io_bound(pick_ffmpeg_file_native)
+        if f: inp.value = f
+
+    @ui.refreshable
+    async def characters_gallery_ui():
+        if not state.characters_result:
+            ui.label("Запустите поиск персонажей — здесь появятся карточки персонажей...").classes("text-gray-400 m-4")
+            return
+        await asyncio.sleep(0.001)
+        clusters = state.characters_result
+        sel = state.sel_characters
+        n_sel = sum(1 for v in sel.values() if v)
+        with ui.column().classes('w-full h-full flex flex-col p-0 m-0 gap-0 relative'):
+            with ui.column().classes('w-full shrink-0 bg-gray-900 p-4 pb-2 border-b border-gray-800 z-20 gap-0 shadow-md'):
+                with ui.row().classes('w-full flex justify-between items-center p-2 bg-gray-800 rounded-lg'):
+                    with ui.row().classes('gap-2 items-center'):
+                        ui.label(f'Персонажей: {len(clusters)}').classes('text-teal-300 font-bold text-sm')
+                        ui.button('Выбрать всё', on_click=lambda: ui.timer(0, lambda: _chars_set_all(True), once=True)).props('outline color=white dense')
+                        ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: _chars_set_all(False), once=True)).props('outline color=white dense')
+                        ui.label(f'Выбрано: {n_sel}').classes('text-gray-300 text-xs ml-2')
+                    with ui.row().classes('gap-2 items-center'):
+                        ui.button('📦 Датасеты', icon='inventory', on_click=lambda: _spawn(run_characters_datasets())).props('color=teal-800 dense').tooltip('Скопировать кадры выбранных персонажей в подпапки')
+                        ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_characters_clips())).props('color=orange-800 dense').tooltip('Нарезать видеоклипы для выбранных персонажей')
+                        ui.button('🔗 Склеить', icon='call_merge', on_click=lambda: _spawn(run_characters_concat())).props('color=purple-800 dense outline').tooltip('Склеить клипы в один файл на персонажа')
+            with ui.column().classes('w-full flex-1 overflow-y-auto p-4'):
+                with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
+                    for c in clusters:
+                        cid = c['id']
+                        crop = c.get('crop') or ''
+                        safe_crop = urllib.parse.quote(crop) if crop else ''
+                        tr = c.get('time_range_sec') or [0, 0]
+                        first_frame = (c.get('all_frames') or [''])[0]
+                        with ui.card().classes('bg-gray-800 border border-gray-700 hover:border-teal-500 transition-colors p-0 overflow-hidden relative'):
+                            with ui.row().classes('absolute top-2 left-2 bg-black/60 rounded px-1 z-10'):
+                                ui.checkbox().bind_value(state.sel_characters, str(cid))
+                            with ui.context_menu():
+                                ui.menu_item('Открыть папку крапа', on_click=lambda p=crop: reveal_file_native(p) if p else None)
+                                ui.menu_item('Открыть папку кадров', on_click=lambda p=first_frame: reveal_file_native(p) if p else None)
+                                ui.menu_item('Копировать путь крапа', on_click=lambda p=crop: ui.clipboard.write(p) if p else None)
+                            if crop:
+                                ui.image(f"/thumb/{safe_crop}").classes('w-full aspect-square object-contain cursor-pointer bg-black').props('fit=contain loading="lazy"')
+                            else:
+                                ui.label('Нет крапа').classes('w-full aspect-square flex items-center justify-center text-gray-500 bg-black')
+                            with ui.column().classes('w-full p-2 bg-gray-800 gap-1'):
+                                ui.label(f'Персонаж {cid}').classes('text-teal-300 font-bold text-sm')
+                                ui.label(f"Лиц: {c['faces']} · Кадров: {c['frames']}").classes('text-gray-300 text-xs')
+                                ui.label(f'Сек: {tr[0]}–{tr[1]}').classes('text-gray-400 text-xs')
+                                with ui.row().classes('w-full justify-end gap-1'):
+                                    ui.button(icon='folder', on_click=lambda p=crop: reveal_file_native(p) if p else None).props('flat round dense color=white').tooltip('Папка крапа')
+                                    ui.button(icon='video_library', on_click=lambda p=first_frame: reveal_file_native(p) if p else None).props('flat round dense color=white').tooltip('Папка кадров')
 
     # --- КОМПОНЕНТ ГАЛЕРЕИ ТЕГОВ ---
     @ui.refreshable
@@ -7564,6 +7880,65 @@ async def index_page():
 
             with ui.column().classes('flex-1 w-0 bg-gray-900 rounded-xl border border-gray-800 overflow-hidden h-full relative p-0'):
                 await face_gallery_ui()
+
+        # ВКЛАДКА: ПЕРСОНАЖИ (уникальные персонажи / датасеты / клипы)
+        with ui.tab_panel(tab_chars).classes('w-full h-[calc(100vh-115px)] p-4 flex flex-row flex-nowrap items-stretch gap-4'):
+            state.chars_eps = float(cfg.get('chars_eps', state.chars_eps))
+            state.chars_min_samples = int(cfg.get('chars_min_samples', state.chars_min_samples))
+            state.chars_det_thresh = float(cfg.get('chars_det_thresh', state.chars_det_thresh))
+            state.chars_ffmpeg = cfg.get('ffmpeg_path', state.chars_ffmpeg)
+            state.chars_base_dir = cfg.get('chars_dir', state.chars_base_dir)
+            state.chars_crops_dir = cfg.get('chars_crops_dir', state.chars_crops_dir)
+            state.chars_video = cfg.get('chars_video', state.chars_video)
+            state.chars_datasets_dir = cfg.get('chars_datasets_dir', state.chars_datasets_dir)
+            state.chars_clips_dir = cfg.get('chars_clips_dir', state.chars_clips_dir)
+            with ui.column().classes('w-[350px] shrink-0 bg-gray-900 rounded-xl border border-gray-800 shadow-lg flex flex-col overflow-hidden p-0 gap-0'):
+                with ui.row().classes('w-full p-4 pb-2 shrink-0 border-b border-gray-800 bg-gray-900 z-10'):
+                    ui.label('Уникальные персонажи').classes('text-lg font-bold')
+                with ui.column().classes('w-full flex-1 overflow-y-auto p-4 gap-2 min-h-0'):
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
+                        chars_dir = ui.textarea('Папка с кадрами', value=state.chars_base_dir).classes('flex-grow').props('rows=2')
+                        chars_dir.bind_value(state, 'chars_base_dir')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder_multi(chars_dir))).props('flat round dense').tooltip('Добавить папку')
+                    with ui.row().classes('w-full gap-2 mt-2'):
+                        chars_eps = ui.number('eps (тот же человек)', value=state.chars_eps, format='%.2f', step=0.05).classes('flex-1')
+                        chars_eps.bind_value(state, 'chars_eps')
+                        chars_ms = ui.number('min_samples', value=state.chars_min_samples, format='%.0f').classes('w-[110px]')
+                        chars_ms.bind_value(state, 'chars_min_samples')
+                    with ui.row().classes('w-full gap-2 mt-2'):
+                        chars_dt = ui.number('det_thresh', value=state.chars_det_thresh, format='%.2f', step=0.05).classes('flex-1')
+                        chars_dt.bind_value(state, 'chars_det_thresh')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_crops = ui.input('Папка крапов (опц.)', value=state.chars_crops_dir).classes('flex-grow')
+                        chars_crops.bind_value(state, 'chars_crops_dir')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_crops))).props('flat round dense').tooltip('Папка крапов')
+                    ui.separator().classes('my-2')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
+                        chars_video = ui.input('Исходное видео (для клипов)', value=state.chars_video).classes('flex-grow')
+                        chars_video.bind_value(state, 'chars_video')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='movie', on_click=lambda: _spawn(pick_video_file(chars_video))).props('flat round dense').tooltip('Файл видео')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_datasets = ui.input('Папка для датасетов', value=state.chars_datasets_dir).classes('flex-grow')
+                        chars_datasets.bind_value(state, 'chars_datasets_dir')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_datasets))).props('flat round dense').tooltip('Папка')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_clips = ui.input('Папка для клипов', value=state.chars_clips_dir).classes('flex-grow')
+                        chars_clips.bind_value(state, 'chars_clips_dir')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_clips))).props('flat round dense').tooltip('Папка')
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_ff = ui.input('Путь к ffmpeg', value=state.chars_ffmpeg).classes('flex-grow')
+                        chars_ff.bind_value(state, 'chars_ffmpeg')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='terminal', on_click=lambda: _spawn(pick_ffmpeg_file(chars_ff))).props('flat round dense').tooltip('ffmpeg.exe')
+                with ui.row().classes('w-full p-4 pt-2 shrink-0 border-t border-gray-800 bg-gray-900 z-10'):
+                    btn_chars = ui.button('🎭 Найти персонажей', on_click=run_characters_find).classes('w-full bg-teal-600 hover:bg-teal-500 font-bold text-lg')
+            with ui.column().classes('flex-1 w-0 bg-gray-900 rounded-xl border border-gray-800 overflow-hidden h-full relative p-0'):
+                await characters_gallery_ui()
 
         # ВКЛАДКА 5: ТЕГИ (DANBOORU)
         with ui.tab_panel(tab_tags).classes('w-full h-[calc(100vh-115px)] p-4 flex flex-row flex-nowrap items-stretch gap-4'):
