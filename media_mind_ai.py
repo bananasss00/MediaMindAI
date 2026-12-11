@@ -4397,9 +4397,9 @@ class AppState:
         self.chars_range_start = ""      # диапазон обработки, сек ("" = с начала)
         self.chars_range_end = ""        # диапазон обработки, сек ("" = до конца)
         # Детекция персонажей (кэш всегда включён: faces.json/faces.npz в проекте)
-        self.chars_eps = 0.7
+        self.chars_eps = 0.5
         self.chars_min_samples = 2
-        self.chars_det_thresh = 0.5
+        self.chars_det_thresh = 0.7
         self.chars_stride = 1            # детектировать каждый N-й кадр
         # Клипы
         self.chars_clip_min_sec = 0.5    # минимальная длина отрезка, сек
@@ -10496,7 +10496,7 @@ class CharacterCountRequest(BaseModel):
     use_cache: bool = True              # использовать кэш детекции лиц
     eps: float = 0.5                    # косинусная дистанция DBSCAN (порог «тот же человек»)
     min_samples: int = 2                # минимум лиц в кластере, чтобы считаться персонажем
-    det_thresh: float = 0.5             # уверенность детекции лиц
+    det_thresh: float = 0.7             # уверенность детекции лиц
     max_frames: int = 0                 # 0 = все кадры
     crops_dir: Optional[str] = None     # куда класть крапы-представители
     wait: bool = True
