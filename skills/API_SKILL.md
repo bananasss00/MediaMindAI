@@ -282,6 +282,10 @@ just the first 10).
   (crops — matched by the source frame number in `from_frame_NNNN`),
   `select_frames` (representative frame numbers), or `select_all`.
 - `do_copy: false` = dry run: only lists what would be copied.
+- `sort_by_similarity: true` (default) — dataset frames sorted by descending
+  similarity to the cluster centroid: the first file is the most similar face,
+  names carry a rank prefix `0001_frame_NNNN.jpg`, `0002_...` so Explorer order
+  equals similarity order. `false` — old order by frame numbers, no prefixes.
 - Response `dataset_result`: `{dest_root, copy, eps, total_characters,
   datasets[]}`; each dataset: `{label, id, crop, dest, frames,
   time_range_sec, files[]}`.
@@ -323,8 +327,16 @@ on both sides and cut from the video with ffmpeg.
   per side; `clip_max` — max clips per character (0 = unlimited).
 - `concat: true` — stitch all parts of a character into
   `<project>/clips/character_NN/character_NN_full.mp4` (stream copy, instant).
-- Encoding: `h264_nvenc -cq 20 -preset p5` + `aac 128k` (GPU-fast; falls back
-  to `libx264` when NVENC is missing).
+- Part names carry the segment timecodes: `t<start>-<end>.mp4` (zero-padded
+  seconds, e.g. `t0369-0371.mp4`); name order = chronological order.
+- **Resume after interrupt:** parts that already exist (same expected name)
+  are never re-cut — a re-run only cuts the missing ones and quickly finishes
+  an interrupted pass. Stale parts (old `part*.mp4` names or timecodes from
+  previous parameters) are deleted before cutting that character.
+- **Speed:** parts are cut by 3 parallel ffmpeg processes,
+  `h264_nvenc -cq 20 -preset p2` + `aac 128k` (falls back to `libx264` when
+  NVENC is missing). 347 clips of an hour-long film: ~2 min vs ~10 min
+  sequential.
 - Response `clips_result`: `{clips_root, video, clips_made, concatenated,
   characters[]}`; each entry: `{id, label, parts, full}`.
 
@@ -340,7 +352,7 @@ is never copied or moved):
   faces.json         # detection cache: video fingerprint + face metadata
   faces.npz          # detection cache: embedding matrix
   datasets/          # per-character frame datasets (character_NN/)
-  clips/             # per-character clips (character_NN/part*.mp4, _full.mp4)
+  clips/             # per-character clips (character_NN/t<start>-<end>.mp4, _full.mp4)
   .project.json      # marker: video fingerprint (path+size+mtime) + params
 ```
 

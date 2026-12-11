@@ -4401,6 +4401,7 @@ class AppState:
         self.chars_min_samples = 2
         self.chars_det_thresh = 0.7
         self.chars_stride = 1            # детектировать каждый N-й кадр
+        self.chars_ds_sort_similarity = True  # датасеты: кадры по сходству (лучший первый)
         # Клипы
         self.chars_clip_min_sec = 0.5    # минимальная длина отрезка, сек
         self.chars_clip_gap_sec = 2.0    # склеивать пропуски короче, сек
@@ -6865,12 +6866,13 @@ async def index_page():
         dest_root = _chars_project_dirs(cfgd['project'])['datasets']
         os.makedirs(dest_root, exist_ok=True)
         _chars_clear_char_subdirs(dest_root)
-        return _chars_datasets_worker(clusters, dest_root)
+        return _chars_datasets_worker(clusters, dest_root,
+                                      sort_similarity=state.chars_ds_sort_similarity)
 
     def _chars_stage_clips(cfgd, ff, clusters):
         clips_root = _chars_project_dirs(cfgd['project'])['clips']
         os.makedirs(clips_root, exist_ok=True)
-        _chars_clear_char_subdirs(clips_root)
+        # Готовые части не перезаписываются: прерванный прогон продолжается
         # Только части; склейка в full.mp4 — отдельная кнопка «🔗 Склеить»
         return _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
 
@@ -7107,6 +7109,7 @@ async def index_page():
                         ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: _chars_set_all(False), once=True)).props('outline color=white dense').tooltip('Убрать отметки со всех персонажей')
                         ui.label(f'Выбрано: {n_sel}').classes('text-gray-300 text-xs ml-2')
                     with ui.row().classes('gap-2 items-center'):
+                        ui.checkbox('По сходству').bind_value(state, 'chars_ds_sort_similarity').props('dense color=teal').tooltip('Сортировать кадры датасета по сходству персонажу: первый файл — самое похожее лицо, далее по убыванию (префиксы 001_, 002_...). Выключено — старый порядок по номерам кадров')
                         ui.button('📦 Датасеты', icon='inventory', on_click=lambda: _spawn(run_chars_stage_datasets())).props('color=teal-800 dense').tooltip('Скопировать кадры отмеченных персонажей в подпапки проекта/datasets')
                         ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_chars_stage_clips())).props('color=orange-800 dense').tooltip('Нарезать клипы для отмеченных персонажей по настройкам «Нарезка клипов»')
                         ui.button('🔗 Склеить', icon='call_merge', on_click=lambda: _spawn(run_chars_concat())).props('color=purple-800 dense outline').tooltip('Склеить части клипов в один файл на персонажа (без пережатия)')
@@ -10088,7 +10091,7 @@ def _chars_runs(frames, interval=1.0, offset=0.0, min_sec=0.5, gap_sec=2.0, pad_
 
 
 _chars_encoders = [
-    ['-c:v', 'h264_nvenc', '-cq', '20', '-preset', 'p5'],
+    ['-c:v', 'h264_nvenc', '-cq', '20', '-preset', 'p2'],
     ['-c:v', 'libx264', '-crf', '20', '-preset', 'veryfast'],
     ['-c:v', 'libopenh264'],
 ]
@@ -10149,45 +10152,99 @@ def _chars_extract_frames(video, project, interval, range_start, range_end, ff, 
     return len(files), False
 
 
-def _chars_datasets_worker(clusters, dest_root):
+def _chars_datasets_worker(clusters, dest_root, sort_similarity=True):
     total = 0
     for c in clusters:
         sub = os.path.join(dest_root, f"character_{c['id']:02d}")
         os.makedirs(sub, exist_ok=True)
-        for fp in c['all_frames']:
-            shutil.copy2(fp, os.path.join(sub, os.path.basename(fp)))
-            total += 1
-        state.add_log(f"[Датасеты] Датасет character_{c['id']:02d}: {len(c['all_frames'])} кадров -> {sub}")
+        if sort_similarity:
+            # Первый файл — самое похожее лицо персонажу, далее по убыванию
+            frames = c.get('best_first') or c['all_frames']
+            for rank, fp in enumerate(frames, 1):
+                shutil.copy2(fp, os.path.join(sub, f'{rank:04d}_{os.path.basename(fp)}'))
+        else:
+            frames = c['all_frames']
+            for fp in frames:
+                shutil.copy2(fp, os.path.join(sub, os.path.basename(fp)))
+        total += len(frames)
+        state.add_log(f"[Датасеты] Датасет character_{c['id']:02d}: {len(frames)} кадров -> {sub}")
     state.add_log(f'[Датасеты] ✅ Датасеты собраны: {len(clusters)} перс., {total} кадров -> {dest_root}')
     return total
 
 
 def _chars_clips_worker(clusters, video, clips_root, ff, cfgd):
-    made = 0
+    """Нарезка клипов: таймкоды в именах, пропуск готовых частей (продолжение),
+    3 части параллельно. Прерванный прогон continuing — готовые файлы не трогаются."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    made = [0]
+    skipped = [0]
+    lock = threading.Lock()
+    max_end = 0.0
+    char_runs = {}
     for c in clusters:
         label = f"character_{c['id']:02d}"
-        sub = os.path.join(clips_root, label)
-        os.makedirs(sub, exist_ok=True)
         runs = _chars_runs(c['all_frames'], cfgd['interval'],
                            float(cfgd.get('range_start') or 0),
                            cfgd['clip_min_sec'], cfgd['clip_gap_sec'], cfgd['clip_pad_sec'])
         if cfgd.get('clip_max') and len(runs) > int(cfgd['clip_max']):
             runs = sorted(runs, key=lambda r: -r[1])[:int(cfgd['clip_max'])]
             runs = sorted(runs, key=lambda r: r[0])
-        for k, (start, dur, _fs) in enumerate(runs, 1):
-            if search_engine.cancel_flag:
-                state.add_log('[Датасеты] Клипы: отменено пользователем')
-                return made
-            out = os.path.join(sub, f'part{k}.mp4')
-            state.status_text = f'Клипы: {label} part{k} [{start:.1f}..{start + dur:.1f}s]'
-            ok, err = _chars_ffmpeg_cut(ff, video, round(start, 3), round(dur, 3), out)
+        char_runs[label] = runs
+        for (start, dur, _fs) in runs:
+            max_end = max(max_end, start + dur)
+    width = max(4, len(str(int(max_end))))
+    tasks = []
+    for c in clusters:
+        label = f"character_{c['id']:02d}"
+        sub = os.path.join(clips_root, label)
+        os.makedirs(sub, exist_ok=True)
+        runs = char_runs[label]
+        expected = set()
+        for (start, dur, _fs) in runs:
+            end = start + dur
+            expected.add(f"t{int(start):0{width}d}-{int(round(end)):0{width}d}.mp4")
+        # Удаляем устаревшие части: старое имя part*.mp4 и таймкоды прошлых параметров
+        stale = [f for f in os.listdir(sub)
+                 if f.lower().endswith('.mp4') and not f.endswith('_full.mp4')
+                 and f not in expected]
+        for f in stale:
+            try:
+                os.remove(os.path.join(sub, f))
+            except OSError:
+                pass
+        if stale:
+            state.add_log(f'[Датасеты] {label}: удалено устаревших частей: {len(stale)}')
+        for (start, dur, _fs) in runs:
+            end = start + dur
+            name = f"t{int(start):0{width}d}-{int(round(end)):0{width}d}.mp4"
+            tasks.append((label, sub, start, dur, os.path.join(sub, name), name))
+
+    def cut_one(label, sub, start, dur, out, name):
+        if search_engine.cancel_flag:
+            return
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            with lock:
+                skipped[0] += 1
+            return
+        state.status_text = f'Клипы: {label} [{start:.1f}..{start + dur:.1f}s]'
+        ok, err = _chars_ffmpeg_cut(ff, video, round(start, 3), round(dur, 3), out)
+        with lock:
             if ok:
-                made += 1
-                state.add_log(f'[Датасеты] ✂ {label}/part{k}.mp4 [{start:.1f}..{start + dur:.1f}s]')
+                made[0] += 1
+                state.add_log(f'[Датасеты] ✂ {label}/{name} [{start:.1f}..{start + dur:.1f}s]')
             else:
-                state.add_log(f'[Датасеты] ❌ {label}/part{k}: {err[:200]}')
-    state.add_log(f'[Датасеты] ✅ Клипы нарезаны: {made} -> {clips_root}')
-    return made
+                state.add_log(f'[Датасеты] ❌ {label}/{name}: {err[:200]}')
+
+    if tasks:
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(cut_one, *t) for t in tasks]
+            for f in futs:
+                f.result()
+    if search_engine.cancel_flag:
+        state.add_log('[Датасеты] Клипы: отменено пользователем — готовые части сохранены, следующий запуск продолжит')
+    state.add_log(f'[Датасеты] ✅ Клипы: {made[0]} нарезано, {skipped[0]} пропущено (готовые) -> {clips_root}')
+    return made[0]
 
 
 def _chars_concat_worker(clusters, clips_root, ff):
@@ -10463,6 +10520,21 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
             n = face_nums[j]
             if n:
                 secs.append(round(frame_offset + (n - 1) * frame_interval, 1))
+        # best_first — кадры кластера по убыванию сходства к центройду эмбеддингов
+        emb_m = np.array([faces[j][3] for j in members], dtype=np.float32)
+        if emb_m.ndim == 2 and len(emb_m):
+            emb_n = emb_m / (np.linalg.norm(emb_m, axis=1, keepdims=True) + 1e-9)
+            centroid = emb_n.mean(axis=0)
+            centroid = centroid / (np.linalg.norm(centroid) + 1e-9)
+            sims = emb_n @ centroid
+            frame_sim = {}
+            for j, s in zip(members, sims):
+                p = faces[j][0]
+                if float(s) > frame_sim.get(p, -2.0):
+                    frame_sim[p] = float(s)
+            best_first = sorted(frame_sim, key=lambda p: -frame_sim[p])
+        else:
+            best_first = list(frame_paths)
         out_clusters.append({
             'id': len(out_clusters) + 1,
             'faces': len(members),
@@ -10470,6 +10542,7 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
             'time_range_sec': [min(secs), max(secs)] if secs else None,
             'first_frames': frame_paths[:10],
             'all_frames': frame_paths,
+            'best_first': best_first,
             'crop': crop_path,
         })
     return {'files': files, 'faces': faces, 'clusters': out_clusters,
@@ -10603,6 +10676,7 @@ class CharacterDatasetRequest(BaseModel):
     select_frames: Optional[list] = None # номера исходных кадров-представителей
     select_all: bool = False
     do_copy: bool = True                 # False = dry run (только показать, что копируется)
+    sort_by_similarity: bool = True      # кадры датасета по убыванию сходства персонажу
     wait: bool = True
     timeout: float = 600
 
@@ -10624,23 +10698,26 @@ def _api_characters_dataset_worker(task, params):
         if not dest_root:
             raise Exception('Укажите dest_root или project_dir')
         os.makedirs(dest_root, exist_ok=True)
+        sort_sim = bool(params.get('sort_by_similarity', True))
         datasets = []
         for c in selected:
             label = f"character_{c['id']:02d}"
             sub = os.path.join(dest_root, label)
             os.makedirs(sub, exist_ok=True)
+            frames = (c.get('best_first') or c['all_frames']) if sort_sim else c['all_frames']
             copied = []
-            for fp in c['all_frames']:
-                dst = os.path.join(sub, os.path.basename(fp))
+            for rank, fp in enumerate(frames, 1):
+                name = f'{rank:04d}_{os.path.basename(fp)}' if sort_sim else os.path.basename(fp)
+                dst = os.path.join(sub, name)
                 if params['copy']:
                     shutil.copy2(fp, dst)
-                copied.append(dst if params['copy'] else os.path.basename(fp))
+                copied.append(dst if params['copy'] else name)
             datasets.append({
                 'label': label,
                 'id': c['id'],
                 'crop': c['crop'],
                 'dest': sub,
-                'frames': len(c['all_frames']),
+                'frames': len(frames),
                 'time_range_sec': c['time_range_sec'],
                 'files': copied,
             })
@@ -10680,6 +10757,7 @@ async def api_characters_dataset(req: CharacterDatasetRequest):
         'select_ids': req.select_ids, 'select_crops': req.select_crops,
         'select_frames': req.select_frames, 'select_all': req.select_all,
         'copy': req.do_copy,
+        'sort_by_similarity': bool(req.sort_by_similarity),
     }
     with api_start_lock:
         _api_check_busy()
