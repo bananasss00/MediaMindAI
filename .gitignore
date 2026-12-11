@@ -1,0 +1,16 @@
+__pycache__
+.git-old
+/ffmpeg
+/models
+/.venv
+/py313
+/dir_cache.json
+/image_cache.db
+/run.bat.txt
+/bin
+/ArtiMuse_Model
+/images_to_evaluate
+/.thumbs
+/.bin
+/.uv_python
+.pi_handoff.md
