@@ -7109,7 +7109,7 @@ async def index_page():
                         ui.button('Снять всё', on_click=lambda: ui.timer(0, lambda: _chars_set_all(False), once=True)).props('outline color=white dense').tooltip('Убрать отметки со всех персонажей')
                         ui.label(f'Выбрано: {n_sel}').classes('text-gray-300 text-xs ml-2')
                     with ui.row().classes('gap-2 items-center'):
-                        ui.checkbox('По сходству').bind_value(state, 'chars_ds_sort_similarity').props('dense color=teal').tooltip('Сортировать кадры датасета по сходству персонажу: первый файл — самое похожее лицо, далее по убыванию (префиксы 001_, 002_...). Выключено — старый порядок по номерам кадров')
+                        ui.checkbox('По сходству').bind_value(state, 'chars_ds_sort_similarity').props('dense color=teal').tooltip('Сортировать кадры датасета по сходству персонажу: первый файл — самое похожее лицо, далее по убыванию (префиксы 0001_, 0002_...). Выключено — старый порядок по номерам кадров')
                         ui.button('📦 Датасеты', icon='inventory', on_click=lambda: _spawn(run_chars_stage_datasets())).props('color=teal-800 dense').tooltip('Скопировать кадры отмеченных персонажей в подпапки проекта/datasets')
                         ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_chars_stage_clips())).props('color=orange-800 dense').tooltip('Нарезать клипы для отмеченных персонажей по настройкам «Нарезка клипов»')
                         ui.button('🔗 Склеить', icon='call_merge', on_click=lambda: _spawn(run_chars_concat())).props('color=purple-800 dense outline').tooltip('Склеить части клипов в один файл на персонажа (без пережатия)')
