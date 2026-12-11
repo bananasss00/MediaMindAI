@@ -4396,31 +4396,22 @@ class AppState:
         self.chars_interval = 1.0        # интервал кадров, сек
         self.chars_range_start = ""      # диапазон обработки, сек ("" = с начала)
         self.chars_range_end = ""        # диапазон обработки, сек ("" = до конца)
-        # Этапы пайплайна (чекбоксы «что выполнять»)
-        self.chars_do_frames = True
-        self.chars_do_chars = True
-        self.chars_do_datasets = True
-        self.chars_do_clips = True
-        # Детекция персонажей
+        # Детекция персонажей (кэш всегда включён: faces.json/faces.npz в проекте)
         self.chars_eps = 0.7
         self.chars_min_samples = 2
         self.chars_det_thresh = 0.5
         self.chars_stride = 1            # детектировать каждый N-й кадр
-        self.chars_use_cache = True      # использовать кэш детекции лиц
-        self.chars_clean_frames = False  # удалить frames/ после датасетов и клипов
         # Клипы
         self.chars_clip_min_sec = 0.5    # минимальная длина отрезка, сек
         self.chars_clip_gap_sec = 2.0    # склеивать пропуски короче, сек
         self.chars_clip_pad_sec = 0.3    # паддинг до/после отрезка, сек
         self.chars_clip_max = 0          # максимум клипов на персонажа (0 = без лимита)
-        self.chars_clip_concat = True    # склеивать части в full.mp4
         # Legacy-ключи старого вида вкладки (для миграции конфига)
         self.chars_base_dir = ""
         self.chars_crops_dir = ""
         self.chars_datasets_dir = ""
         self.chars_clips_dir = ""
         self.chars_project_input = None  # ссылка на поле «Папка проекта» (диалог)
-        self.chars_pipeline_busy = False
         
         self.viewer_open = False
         self.viewer_items =[]
@@ -6813,13 +6804,11 @@ async def index_page():
             'min_samples': max(1, int(state.chars_min_samples)),
             'det_thresh': float(state.chars_det_thresh),
             'stride': max(1, int(state.chars_stride)),
-            'use_cache': bool(state.chars_use_cache),
+            'use_cache': True,
             'clip_min_sec': float(state.chars_clip_min_sec),
             'clip_gap_sec': float(state.chars_clip_gap_sec),
             'clip_pad_sec': float(state.chars_clip_pad_sec),
             'clip_max': int(state.chars_clip_max),
-            'clip_concat': bool(state.chars_clip_concat),
-            'clean_frames': bool(state.chars_clean_frames),
         }
 
     def _chars_save_settings():
@@ -6833,17 +6822,10 @@ async def index_page():
             'chars_min_samples': state.chars_min_samples,
             'chars_det_thresh': state.chars_det_thresh,
             'chars_stride': state.chars_stride,
-            'chars_use_cache': state.chars_use_cache,
-            'chars_clean_frames': state.chars_clean_frames,
             'chars_clip_min_sec': state.chars_clip_min_sec,
             'chars_clip_gap_sec': state.chars_clip_gap_sec,
             'chars_clip_pad_sec': state.chars_clip_pad_sec,
             'chars_clip_max': state.chars_clip_max,
-            'chars_clip_concat': state.chars_clip_concat,
-            'chars_do_frames': state.chars_do_frames,
-            'chars_do_chars': state.chars_do_chars,
-            'chars_do_datasets': state.chars_do_datasets,
-            'chars_do_clips': state.chars_do_clips,
             'ffmpeg_path': state.chars_ffmpeg,
         })
 
@@ -6889,10 +6871,8 @@ async def index_page():
         clips_root = _chars_project_dirs(cfgd['project'])['clips']
         os.makedirs(clips_root, exist_ok=True)
         _chars_clear_char_subdirs(clips_root)
-        made = _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
-        if cfgd['clip_concat']:
-            _chars_concat_worker(clusters, clips_root, ff)
-        return made
+        # Только части; склейка в full.mp4 — отдельная кнопка «🔗 Склеить»
+        return _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
 
     def _chars_clear_char_subdirs(root):
         """Удаляет character_* подпапки — производные данные предыдущего прогона."""
@@ -6912,6 +6892,10 @@ async def index_page():
         ff = _chars_ffmpeg_path()
         if not ff:
             ui.notify('ffmpeg не найден — укажите путь в панели', type='negative')
+            return
+        marker = _chars_marker_read(cfgd['project'])
+        if marker and marker.get('video_hash') != _chars_video_fingerprint(cfgd['video']):
+            _chars_show_switch_dialog(marker, cfgd)
             return
         state.is_processing = True
         search_engine.cancel_flag = False
@@ -7020,91 +7004,6 @@ async def index_page():
             state.progress = 1.0
             state.status_text = 'Готово'
 
-    # --- Пайплайн: все включённые этапы подряд ---
-
-    async def run_pipeline():
-        cfgd = _chars_cfg()
-        if not _chars_validate(cfgd, True, True):
-            return
-        ff = _chars_ffmpeg_path()
-        if not ff:
-            ui.notify('ffmpeg не найден — укажите путь в панели', type='negative')
-            return
-        marker = _chars_marker_read(cfgd['project'])
-        if marker and marker.get('video_hash') != _chars_video_fingerprint(cfgd['video']):
-            _chars_show_switch_dialog(marker, cfgd)
-            return
-        await _chars_run_stages(cfgd, ff)
-
-    async def _chars_run_stages(cfgd, ff):
-        state.chars_pipeline_busy = True
-        state.is_processing = True
-        search_engine.cancel_flag = False
-        state.progress = 0.0
-        _chars_save_settings()
-        prev_marker = _chars_marker_read(cfgd['project'])
-        try:
-            if state.chars_do_frames:
-                state.status_text = 'Датасеты: этап 1/4 — извлечение кадров...'
-                await run.io_bound(_chars_stage_frames, cfgd, ff, False)
-                if search_engine.cancel_flag:
-                    state.add_log('[Датасеты] 🛑 Пайплайн прерван (этап: кадры)')
-                    return
-            # Маркер пишем ПОСЛЕ этапа кадров: иначе проверка «видео сменилось»
-            # внутри извлечения всегда видела бы свежий маркер и не чистила кадры
-            _chars_marker_write(cfgd['project'], cfgd['video'], extra={
-                'interval': cfgd['interval'], 'range_start': cfgd['range_start'],
-                'range_end': cfgd['range_end']})
-            if prev_marker and prev_marker.get('video_hash') != _chars_video_fingerprint(cfgd['video']):
-                state.add_log('[Датасеты] ⚠ Видео в проекте сменилось — этапы 3–4 '
-                              'перезапишут подпапки character_*')
-            if state.chars_do_chars or state.chars_do_datasets or state.chars_do_clips:
-                state.status_text = 'Датасеты: этап 2/4 — поиск персонажей...'
-                ana = await run.io_bound(_chars_stage_chars, cfgd)
-                state.characters_result = ana['clusters']
-                state.sel_characters = {str(c['id']): False for c in ana['clusters']}
-                characters_gallery_ui.refresh()
-                state.add_log(f"[Датасеты] ✅ Персонажей: {len(ana['clusters'])} "
-                              f"(лиц {len(ana['faces'])}, шум {ana['noise']})")
-                if search_engine.cancel_flag:
-                    state.add_log('[Датасеты] 🛑 Пайплайн прерван (этап: персонажи)')
-                    return
-            if state.chars_do_datasets:
-                clusters = _chars_selected_clusters()
-                if clusters:
-                    state.status_text = 'Датасеты: этап 3/4 — датасеты...'
-                    total = await run.io_bound(_chars_stage_datasets, cfgd, clusters)
-                    state.add_log(f'[Датасеты] ✅ Датасеты: {len(clusters)} перс., {total} кадров')
-                else:
-                    state.add_log('[Датасеты] ⚠ Датасеты пропущены — персонажи не выбраны')
-                if search_engine.cancel_flag:
-                    state.add_log('[Датасеты] 🛑 Пайплайн прерван (этап: датасеты)')
-                    return
-            if state.chars_do_clips:
-                clusters = _chars_selected_clusters()
-                if clusters:
-                    state.status_text = 'Датасеты: этап 4/4 — клипы...'
-                    made = await run.io_bound(_chars_stage_clips, cfgd, ff, clusters)
-                    state.add_log(f'[Датасеты] ✅ Клипы: {made} файлов')
-                else:
-                    state.add_log('[Датасеты] ⚠ Клипы пропущены — персонажи не выбраны')
-                if search_engine.cancel_flag:
-                    state.add_log('[Датасеты] 🛑 Пайплайн прерван (этап: клипы)')
-                    return
-            if cfgd['clean_frames']:
-                n = _chars_clear_dir(_chars_project_dirs(cfgd['project'])['frames'])
-                state.add_log(f'[Датасеты] 🧹 Кадры удалены: {n} файлов')
-            ui.notify('Пайплайн завершён', type='positive')
-        except Exception as e:
-            state.add_log(f'[Датасеты] ❌ Ошибка пайплайна: {e}')
-            ui.notify(f'Ошибка пайплайна: {e}', type='negative')
-        finally:
-            state.chars_pipeline_busy = False
-            state.is_processing = False
-            state.progress = 1.0
-            state.status_text = 'Готово'
-            characters_gallery_ui.refresh()
-
     # --- Диалог подтверждения при смене видео в том же проекте ---
 
     def _chars_show_switch_dialog(marker, cfgd):
@@ -7144,7 +7043,7 @@ async def index_page():
                             pass
                     state.add_log(f'[Датасеты] 🧹 Папка проекта очищена от «{old_title}» ({n_frames} кадров)')
                     dlg.close()
-                    _spawn(run_pipeline())
+                    _spawn(run_chars_stage_frames())
 
                 def _use_new_folder():
                     newp = (new_path.value or '').strip()
@@ -7156,7 +7055,7 @@ async def index_page():
                         state.chars_project_input.value = newp
                     state.add_log(f'[Датасеты] Папка проекта переключена на «{newp}»')
                     dlg.close()
-                    _spawn(run_pipeline())
+                    _spawn(run_chars_stage_frames())
 
                 ui.button('Очистить и обработать здесь', on_click=_clear_here).props('color=orange-800 dense')
                 ui.button('Новая папка для этого видео', on_click=_use_new_folder).props('color=teal-700 dense')
@@ -7204,7 +7103,7 @@ async def index_page():
                         ui.label(f'Выбрано: {n_sel}').classes('text-gray-300 text-xs ml-2')
                     with ui.row().classes('gap-2 items-center'):
                         ui.button('📦 Датасеты', icon='inventory', on_click=lambda: _spawn(run_chars_stage_datasets())).props('color=teal-800 dense').tooltip('Скопировать кадры отмеченных персонажей в подпапки проекта/datasets')
-                        ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_chars_stage_clips())).props('color=orange-800 dense').tooltip('Нарезать клипы для отмеченных персонажей по настройкам этапа «Клипы»')
+                        ui.button('🎬 Нарезать клипы', icon='movie_edit', on_click=lambda: _spawn(run_chars_stage_clips())).props('color=orange-800 dense').tooltip('Нарезать клипы для отмеченных персонажей по настройкам «Нарезка клипов»')
                         ui.button('🔗 Склеить', icon='call_merge', on_click=lambda: _spawn(run_chars_concat())).props('color=purple-800 dense outline').tooltip('Склеить части клипов в один файл на персонажа (без пережатия)')
             with ui.column().classes('w-full flex-1 overflow-y-auto p-4'):
                 with ui.grid(columns=int(state.grid_columns)).classes('w-full gap-6 pb-10'):
@@ -8057,17 +7956,10 @@ async def index_page():
             state.chars_range_start = str(cfg.get('chars_range_start', '') or '')
             state.chars_range_end = str(cfg.get('chars_range_end', '') or '')
             state.chars_stride = int(cfg.get('chars_stride', state.chars_stride))
-            state.chars_use_cache = bool(cfg.get('chars_use_cache', state.chars_use_cache))
-            state.chars_clean_frames = bool(cfg.get('chars_clean_frames', state.chars_clean_frames))
             state.chars_clip_min_sec = float(cfg.get('chars_clip_min_sec', state.chars_clip_min_sec))
             state.chars_clip_gap_sec = float(cfg.get('chars_clip_gap_sec', state.chars_clip_gap_sec))
             state.chars_clip_pad_sec = float(cfg.get('chars_clip_pad_sec', state.chars_clip_pad_sec))
             state.chars_clip_max = int(cfg.get('chars_clip_max', state.chars_clip_max))
-            state.chars_clip_concat = bool(cfg.get('chars_clip_concat', state.chars_clip_concat))
-            state.chars_do_frames = bool(cfg.get('chars_do_frames', state.chars_do_frames))
-            state.chars_do_chars = bool(cfg.get('chars_do_chars', state.chars_do_chars))
-            state.chars_do_datasets = bool(cfg.get('chars_do_datasets', state.chars_do_datasets))
-            state.chars_do_clips = bool(cfg.get('chars_do_clips', state.chars_do_clips))
             with ui.column().classes('w-[360px] shrink-0 bg-gray-900 rounded-xl border border-gray-800 shadow-lg flex flex-col overflow-hidden p-0 gap-0'):
                 with ui.row().classes('w-full p-4 pb-2 shrink-0 border-b border-gray-800 bg-gray-900 z-10'):
                     ui.label('Датасеты').classes('text-lg font-bold')
@@ -8086,11 +7978,19 @@ async def index_page():
                         state.chars_project_input = chars_project
                         with ui.column().classes('gap-0 pt-2'):
                             ui.button(icon='create_new_folder', on_click=lambda: _spawn(select_folder(chars_project))).props('flat round dense').tooltip('Папка проекта')
-                    with ui.row().classes('w-full gap-2 mt-2'):
+                    with ui.row().classes('w-full items-start gap-1 flex-nowrap mt-2'):
+                        chars_ff = ui.input('Путь к ffmpeg', value=state.chars_ffmpeg).classes('flex-grow')
+                        chars_ff.bind_value(state, 'chars_ffmpeg')
+                        chars_ff.tooltip('Путь к ffmpeg.exe (нужен для кадров и клипов; найду сам, если пусто)')
+                        with ui.column().classes('gap-0 pt-2'):
+                            ui.button(icon='terminal', on_click=lambda: _spawn(pick_ffmpeg_file(chars_ff))).props('flat round dense').tooltip('ffmpeg.exe')
+                    ui.separator().classes('my-2')
+                    ui.label('Кадры').classes('text-teal-300 font-bold text-[11px] uppercase tracking-wider')
+                    with ui.row().classes('w-full gap-2 mt-1'):
                         chars_interval = ui.number('Интервал кадров, сек', value=state.chars_interval, format='%.2f', step=0.25).classes('flex-1')
                         chars_interval.bind_value(state, 'chars_interval')
                         chars_interval.tooltip('Как часто снимать кадры из видео. 1 = каждый раз, 0.5 = каждый полсекунды, 2 = каждый два')
-                    with ui.row().classes('w-full gap-2 mt-2'):
+                    with ui.row().classes('w-full gap-2 mt-1'):
                         chars_rstart = ui.input('Сек с (пусто = с начала)', value=state.chars_range_start).classes('flex-1')
                         chars_rstart.bind_value(state, 'chars_range_start')
                         chars_rstart.tooltip('Обработать только кусок видео: начало в секундах. Пусто = с начала фильма')
@@ -8098,20 +7998,8 @@ async def index_page():
                         chars_rend.bind_value(state, 'chars_range_end')
                         chars_rend.tooltip('Конец куска в секундах. Пусто = до конца фильма. Для пилота на длинном фильме')
                     ui.separator().classes('my-2')
-                    ui.label('Этапы').classes('text-teal-300 font-bold text-[11px] uppercase tracking-wider')
-                    cb_frames = ui.checkbox('Извлечь кадры', value=state.chars_do_frames)
-                    cb_frames.bind_value(state, 'chars_do_frames')
-                    cb_frames.tooltip('Этап 1: достать кадры из видео с заданным интервалом в проекта/frames')
-                    with ui.row().classes('w-full items-start gap-1 flex-nowrap'):
-                        chars_ff = ui.input('Путь к ffmpeg', value=state.chars_ffmpeg).classes('flex-grow')
-                        chars_ff.bind_value(state, 'chars_ffmpeg')
-                        chars_ff.tooltip('Путь к ffmpeg.exe (нужен для кадров и клипов; найду сам, если пусто)')
-                        with ui.column().classes('gap-0 pt-2'):
-                            ui.button(icon='terminal', on_click=lambda: _spawn(pick_ffmpeg_file(chars_ff))).props('flat round dense').tooltip('ffmpeg.exe')
-                    ui.separator().classes('my-1')
-                    cb_chars = ui.checkbox('Unique-персонажи', value=state.chars_do_chars)
-                    cb_chars.bind_value(state, 'chars_do_chars')
-                    cb_chars.tooltip('Этап 2: найти уникальных персонажей по лицам (инсайдфейс + DBSCAN). Результат — карточки в галерее справа')
+                    ui.label('Детекция лиц').classes('text-teal-300 font-bold text-[11px] uppercase tracking-wider')
+                    ui.label('Кэш всегда включён: лица и эмбеддинги лежат в проекте (faces.json/faces.npz), подкрутка eps — мгновенная').classes('text-gray-500 text-[10px] leading-tight')
                     with ui.row().classes('w-full gap-2 mt-1'):
                         chars_eps = ui.number('eps', value=state.chars_eps, format='%.2f', step=0.05).classes('flex-1')
                         chars_eps.bind_value(state, 'chars_eps')
@@ -8126,17 +8014,8 @@ async def index_page():
                         chars_stride = ui.number('шаг детекции', value=state.chars_stride, format='%.0f', step=1).classes('w-[130px]')
                         chars_stride.bind_value(state, 'chars_stride')
                         chars_stride.tooltip('Анализировать каждый N-й кадр, остальные подхватывать по соседям. 1 = каждый кадр (медленнее, точнее). На часовике ставь 2–3')
-                    cb_cache = ui.checkbox('Кэш детекции лиц', value=state.chars_use_cache)
-                    cb_cache.bind_value(state, 'chars_use_cache')
-                    cb_cache.tooltip('Хранить лица и эмбеддинги в проекте (faces.json/faces.npz). Повторный запуск и подкрутка eps — мгновенные, детекция не повторяется')
-                    ui.separator().classes('my-1')
-                    cb_datasets = ui.checkbox('Датасеты', value=state.chars_do_datasets)
-                    cb_datasets.bind_value(state, 'chars_do_datasets')
-                    cb_datasets.tooltip('Этап 3: скопировать кадры отмеченных галереей персонажей в проекта/datasets/character_NN. Персонажи выбираются чекбоксами в галерее справа')
-                    ui.separator().classes('my-1')
-                    cb_clips = ui.checkbox('Клипы', value=state.chars_do_clips)
-                    cb_clips.bind_value(state, 'chars_do_clips')
-                    cb_clips.tooltip('Этап 4: нарезать видеоклипы для отмеченных персонажей в проекта/clips и склеить части в full.mp4')
+                    ui.separator().classes('my-2')
+                    ui.label('Нарезка клипов').classes('text-teal-300 font-bold text-[11px] uppercase tracking-wider')
                     with ui.row().classes('w-full gap-2 mt-1'):
                         chars_cmin = ui.number('мин. длина, сек', value=state.chars_clip_min_sec, format='%.2f').classes('flex-1')
                         chars_cmin.bind_value(state, 'chars_clip_min_sec')
@@ -8151,16 +8030,9 @@ async def index_page():
                         chars_cmax = ui.number('макс. клипов', value=state.chars_clip_max, format='%.0f').classes('flex-1')
                         chars_cmax.bind_value(state, 'chars_clip_max')
                         chars_cmax.tooltip('Максимум клипов на персонажа (самые длинные по длительности). 0 = без лимита')
-                    cb_concat = ui.checkbox('Склеить части в full.mp4', value=state.chars_clip_concat)
-                    cb_concat.bind_value(state, 'chars_clip_concat')
-                    cb_concat.tooltip('Сшить все части персонажа в один файл без пережатия (concat, мгновенно)')
-                    cb_clean = ui.checkbox('Удалить кадры после датасетов и клипов', value=state.chars_clean_frames)
-                    cb_clean.bind_value(state, 'chars_clean_frames')
-                    cb_clean.tooltip('Освободить место: удалить проекта/frames после этапов датасетов и клипов. Крапы, датасеты и клипы остаются')
                 with ui.row().classes('w-full p-4 pt-2 shrink-0 border-t border-gray-800 bg-gray-900 z-10 gap-2 items-center'):
-                    ui.button('🎞', on_click=lambda: _spawn(run_chars_stage_frames())).props('dense color=gray-700').tooltip('Только извлечь кадры (этап 1)')
-                    ui.button('🎭', on_click=lambda: _spawn(run_chars_stage_chars())).props('dense color=gray-700').tooltip('Только найти персонажей (этап 2)')
-                    ui.button('▶ Запустить пайплайн', on_click=lambda: _spawn(run_pipeline())).classes('flex-1 bg-teal-600 hover:bg-teal-500 font-bold').tooltip('Выполнит включённые этапы по порядку: кадры → персонажи → датасеты → клипы')
+                    ui.button('🎞 Кадры', on_click=lambda: _spawn(run_chars_stage_frames())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Извлечь/обновить кадры из видео в проекта/frames (интервал и окно выше)')
+                    ui.button('🎭 Персонажи', on_click=lambda: _spawn(run_chars_stage_chars())).classes('flex-1 bg-gray-700 hover:bg-gray-600 font-bold').tooltip('Найти уникальных персонажей по лицам — карточки появятся в галерее справа')
             with ui.column().classes('flex-1 w-0 bg-gray-900 rounded-xl border border-gray-800 overflow-hidden h-full relative p-0'):
                 characters_gallery_ui()
 

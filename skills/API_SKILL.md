@@ -351,8 +351,9 @@ is never copied or moved):
   The UI pipeline compares it with the selected video: when the video changes
   for the same folder it asks «Новая папка для этого видео / Очистить и
   обработать здесь / Отмена» so datasets/clips of different videos never mix.
-- **Stages are optional** (UI checkboxes): frames → characters → datasets →
-  clips; each stage can also run standalone.
+- **Stages are buttons, not checkboxes** (UI): panel «🎞 Кадры» и «🎭 Персонажи»;
+  галерея «📦 Датасеты», «🎬 Нарезать клипы», «🔗 Склеить» — работают по
+  отмеченным персонажам. Кэш детекции всегда включён; автосклейки в клипах нет.
 
 ### 3.4 Face search (tab «Поиск по лицу»)
 
