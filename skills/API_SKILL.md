@@ -163,17 +163,53 @@ Clusters `{name, count, truncated, files: [...]}`; names are
 
 Files land in `dest/<Cluster_name>/`. Same `auto`/`all`/`paths` selection.
 
-### 3.3 Unique characters over frames (faces)
+### 3.3 Unique characters over frames (faces) + project pipeline
+
+#### `POST /api/pipeline/frames` — extract video frames into a project folder
+
+Extracts frames of a video into `project_dir/frames` at a given interval
+(default 1 frame per second). Writes/refreshes the `.project.json` marker.
+
+```json
+{
+  "video": "A:\\video\\movie.mp4",
+  "project_dir": "A:\\video\\movie_project",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "force": false,
+  "wait": true,
+  "timeout": 900
+}
+```
+
+- `interval` — seconds per frame (default 1.0).
+- `range_start`/`range_end` — processing window in seconds (for hour-long films).
+- `force` — re-extract even if frames exist (by default: skip when frames exist
+  and the video fingerprint/params match, `skipped: true`).
+- Response `frames_result`: `{frames_dir, count, skipped}`.
 
 #### `POST /api/characters/count` — count distinct characters in a folder of frames
 
 Detects faces (InsightFace buffalo_l) in every image, clusters the face
 embeddings with DBSCAN on cosine distance, and reports one cluster per distinct
 character. Ideal for a per-second frame extraction of a video.
+Two modes:
+- **frames folder** (`dir`) — as before;
+- **video + project folder** (`video` + `project_dir`) — frames are extracted
+  on the fly and face detection is cached in `project_dir/faces.json` +
+  `faces.npz` (re-runs with the same params are near-instant).
 
 ```json
 {
   "dir": "A:\\vid_tmp\\frames",
+  "video": "A:\\video\\movie.mp4",
+  "project_dir": "A:\\video\\movie_project",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "stride": 1,
+  "use_cache": true,
   "eps": 0.5,
   "min_samples": 2,
   "det_thresh": 0.5,
@@ -185,6 +221,12 @@ character. Ideal for a per-second frame extraction of a video.
 ```
 
 - `dir` — folder of frames/images (non-recursive, sorted).
+- `video` + `project_dir` — project mode: frames go to `project_dir/frames`
+  at `interval` seconds; `range_start`/`range_end` limit the window.
+- `stride` — detect every Nth frame (1 = all; 3–5 for a fast pass over an
+  hour-long film).
+- `use_cache` — reuse `faces.json`/`faces.npz` when the video fingerprint
+  (path+size+mtime) and detection params match (`cache_hit: true` in response).
 - `eps` — DBSCAN cosine distance, the «same person» threshold. InsightFace
   standard same-person band is ~0.5–0.64; **dark/bloodied/dirty footage needs
   0.6–0.7** or one character splits into several clusters.
@@ -193,9 +235,9 @@ character. Ideal for a per-second frame extraction of a video.
 - `det_thresh` — face detection confidence filter (applied on `det_score`).
 - `max_frames` — 0 = process all.
 - `crops_dir` — where to save one representative face crop per character
-  (default `<dir>_characters`).
+  (default `<project>/crops` or `<dir>_characters`).
 - Response `characters_result`: `{frames_processed, faces_found, characters,
-  noise_faces, eps, min_samples, crops_dir, clusters[]}`; each cluster:
+  noise_faces, eps, min_samples, crops_dir, cache_hit, clusters[]}`; each cluster:
   `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
   (`all_frames` = every frame where the character's face was detected).
 
@@ -210,11 +252,18 @@ just the first 10).
 ```json
 {
   "dir": "A:\\vid_tmp\\frames",
+  "video": "A:\\video\\movie.mp4",
+  "project_dir": "A:\\video\\movie_project",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "stride": 1,
+  "use_cache": true,
   "eps": 0.7,
   "min_samples": 2,
   "det_thresh": 0.5,
   "crops_dir": null,
-  "dest_root": "A:\\vid_tmp\\datasets",
+  "dest_root": "A:\\video\\movie_project\\datasets",
   "select_crops": ["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
   "select_ids": null,
   "select_frames": null,
@@ -225,6 +274,10 @@ just the first 10).
 }
 ```
 
+- Project fields (`video`, `project_dir`, `interval`, `range_start/end`,
+  `stride`, `use_cache`) — same as `characters/count`: with a detection cache
+  the datasets are built in a fraction of a second without re-detection.
+- `dest_root` — defaults to `<project>/datasets`.
 - Character selection: `select_ids` (1-based cluster ids), `select_crops`
   (crops — matched by the source frame number in `from_frame_NNNN`),
   `select_frames` (representative frame numbers), or `select_all`.
@@ -232,6 +285,74 @@ just the first 10).
 - Response `dataset_result`: `{dest_root, copy, eps, total_characters,
   datasets[]}`; each dataset: `{label, id, crop, dest, frames,
   time_range_sec, files[]}`.
+
+#### `POST /api/clips/cut` — per-character video clips
+
+For each selected character its face appearances are grouped into continuous
+runs (gaps ≤ `clip_gap_sec` are bridged), each run is padded by `clip_pad_sec`
+on both sides and cut from the video with ffmpeg.
+
+```json
+{
+  "video": "A:\\video\\movie.mp4",
+  "project_dir": "A:\\video\\movie_project",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "eps": 0.7,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "stride": 1,
+  "use_cache": true,
+  "select_ids": [2, 3],
+  "select_crops": null,
+  "select_frames": null,
+  "select_all": false,
+  "clip_min_sec": 0.5,
+  "clip_gap_sec": 2.0,
+  "clip_pad_sec": 0.3,
+  "clip_max": 0,
+  "concat": true,
+  "wait": true,
+  "timeout": 900
+}
+```
+
+- `clip_min_sec` — minimum run length (shorter runs are dropped);
+  `clip_gap_sec` — bridge gaps between appearances; `clip_pad_sec` — padding
+  per side; `clip_max` — max clips per character (0 = unlimited).
+- `concat: true` — stitch all parts of a character into
+  `<project>/clips/character_NN/character_NN_full.mp4` (stream copy, instant).
+- Encoding: `h264_nvenc -cq 20 -preset p5` + `aac 128k` (GPU-fast; falls back
+  to `libx264` when NVENC is missing).
+- Response `clips_result`: `{clips_root, video, clips_made, concatenated,
+  characters[]}`; each entry: `{id, label, parts, full}`.
+
+### 3.3b Project folder layout (tab «Датасеты»)
+
+One project = one video. The project folder is pure output (the source video
+is never copied or moved):
+
+```
+<project>/
+  frames/            # video frames (interval from settings, default 1 s)
+  crops/             # one representative crop per character (char_NN_from_frame_X.jpg)
+  faces.json         # detection cache: video fingerprint + face metadata
+  faces.npz          # detection cache: embedding matrix
+  datasets/          # per-character frame datasets (character_NN/)
+  clips/             # per-character clips (character_NN/part*.mp4, _full.mp4)
+  .project.json      # marker: video fingerprint (path+size+mtime) + params
+```
+
+- **Detection cache** is the key optimization for hour-long films: re-running
+  the same params does not re-compute faces (fractions of a second instead of
+  tens of seconds). Key = video fingerprint + params (interval, det_thresh, stride).
+- **`.project.json` marker** is written after frame extraction (UI and API).
+  The UI pipeline compares it with the selected video: when the video changes
+  for the same folder it asks «Новая папка для этого видео / Очистить и
+  обработать здесь / Отмена» so datasets/clips of different videos never mix.
+- **Stages are optional** (UI checkboxes): frames → characters → datasets →
+  clips; each stage can also run standalone.
 
 ### 3.4 Face search (tab «Поиск по лицу»)
 
@@ -276,9 +397,11 @@ given folders; results sorted by similarity descending.
 | GET | `/api/tasks/{task_id}` | one task status (live progress while running) |
 | POST | `/api/tasks/cancel` | cancel active task (`{}`) or specific one (`{"task_id": ...}`) |
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | list media files of a folder |
-| POST | `/api/characters/count` | count unique characters by face clusters over a frames folder |
+| POST | `/api/pipeline/frames` | extract video frames into a project folder |
+| POST | `/api/characters/count` | count unique characters by face clusters over frames |
 | GET | `/api/characters/results` | last characters run payload |
 | POST | `/api/characters/dataset` | copy per-character frame datasets into subfolders |
+| POST | `/api/clips/cut` | cut per-character clips (+ concat full.mp4) |
 | POST | `/api/face/search` | find files matching a reference face |
 | GET | `/api/face/results` | last face search payload |
 | GET | `/media/<full path>` | the file itself (URL-encoded path) |
@@ -316,31 +439,36 @@ curl -X POST http://127.0.0.1:8190/api/cluster/apply -H "Content-Type: applicati
      -d '{"action":"move","dest":"D:\\сортировка","mode":"all","groups":["Cluster_005","Cluster_001"]}'
 ```
 
-### 4.3 Count unique characters in a video (per-second frames)
+### 4.3 Count unique characters in a video (project mode)
 
 ```bash
-# 1. Extract one frame per second into a subfolder
-mkdir -p "A:/vid_tmp/frames"
-"D:/Programs/Portable/yt-dlp/ffmpeg.exe" -i "A:/vid_tmp/video.mp4" \
-     -vf fps=1 -q:v 2 -start_number 1 "A:/vid_tmp/frames/frame_%04d.jpg" -y
-
-# 2. Count distinct characters (raise eps to 0.6-0.7 for dark/bloody footage)
+# One call does everything: extract frames (1/s) + detect + cluster, cached
 curl -X POST http://127.0.0.1:8190/api/characters/count -H "Content-Type: application/json" \
-     -d '{"dir":"A:\\vid_tmp\\frames","eps":0.7,"min_samples":2,"wait":true,"timeout":600}'
+     -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
+          "interval":1.0,"eps":0.7,"min_samples":2,"use_cache":true,"wait":true,"timeout":1800}'
+
+# Re-run with the same params -> cache_hit: true, fractions of a second
 ```
 
 `characters` in the response = number of distinct characters; `clusters[]` gives
 each character's face count, time range and a representative crop for visual
 verification. Singletons that match nothing land in `noise_faces`.
+For an hour-long film add `"stride": 3` (detect every 3rd frame) and/or
+`range_start`/`range_end` to limit the window; frames-only extraction is
+available via `POST /api/pipeline/frames`.
 
-### 4.4 Per-character datasets and face search
+### 4.4 Per-character datasets, clips and face search
 
 ```bash
-# Datasets: one subfolder per character with every frame where they appear
+# Datasets for two specific characters (cached detection -> instant)
 curl -X POST http://127.0.0.1:8190/api/characters/dataset -H "Content-Type: application/json" \
-     -d '{"dir":"A:\\vid_tmp\\frames","eps":0.7,"dest_root":"A:\\vid_tmp\\datasets",
-          "select_crops":["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
-          "do_copy":true,"wait":true,"timeout":600}'
+     -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
+          "eps":0.7,"select_ids":[2,3],"do_copy":true,"wait":true,"timeout":600}'
+
+# Clips for the same characters, each character stitched into one file
+curl -X POST http://127.0.0.1:8190/api/clips/cut -H "Content-Type: application/json" \
+     -d '{"video":"A:\\видео\\фильм.mp4","project_dir":"A:\\видео\\фильм_проект",
+          "eps":0.7,"select_ids":[2,3],"clip_gap_sec":2.0,"concat":true,"wait":true,"timeout":900}'
 
 # Face search over a folder using a full reference photo
 curl -X POST http://127.0.0.1:8190/api/face/search -H "Content-Type: application/json" \
@@ -399,6 +527,14 @@ print(get("/api/dupes/results?per_page=5"))
   2 files are dropped) — mirrors the UI buttons exactly.
 - **Thumbnails/media** for agent-side viewing: `GET /thumb/<urlencoded path>`
   (300x300 jpg) and `GET /media/<urlencoded path>` (original file).
+- **Project marker and cache:** frame extraction writes `.project.json`
+  (video fingerprint + params). Re-running the same video/params reuses
+  `faces.json`/`faces.npz` (`cache_hit: true`); a different video invalidates
+  the cache and the frames folder is cleared before re-extraction. One project
+  folder = one video — the UI asks for confirmation before mixing videos.
+- **Refreshable galleries must stay synchronous:** `characters_gallery_ui`
+  has no `await` inside its body; an `await` there lets parallel `refresh()`
+  calls interleave and the gallery renders twice in the panel.
 - **Do not edit `state`/engine internals from outside the process**; the API is
   the only supported surface. If a capability is missing, extend the
   «5. REST API» section of `media_mind_ai.py` (before `if __name__`).

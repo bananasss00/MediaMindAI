@@ -88,9 +88,20 @@ Swagger UI: `http://127.0.0.1:<порт>/api/docs` · OpenAPI: `/api/openapi.jso
 ### `POST /api/characters/count` — уникальные персонажи по кадрам
 Детекция лиц (InsightFace buffalo_l) в папке с кадрами → эмбеддинги → кластеризация
 DBSCAN по косинусной дистанции. Один кластер = один персонаж.
+Работает в двух режимах:
+- **по готовой папке кадров** (`dir`) — как раньше;
+- **по видео + папке проекта** (`video` + `project_dir`) — кадры извлекаются
+  сами (этап «кадры»), детекция кэшируется в `project_dir/faces.json` + `faces.npz`.
 ```json
 {
   "dir": "A:\\vid_tmp\\frames",
+  "video": "A:\\видео\\фильм.mp4",
+  "project_dir": "A:\\видео\\фильм_проект",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "stride": 1,
+  "use_cache": true,
   "eps": 0.5,
   "min_samples": 2,
   "det_thresh": 0.5,
@@ -100,17 +111,49 @@ DBSCAN по косинусной дистанции. Один кластер = �
   "timeout": 600
 }
 ```
+- `dir` — папка готовых кадров (старый режим).
+- `video` + `project_dir` — режим проекта: кадры извлекаются в
+  `project_dir/frames` с интервалом `interval` (по умолчанию 1 сек),
+  `range_start`/`range_end` — окно обработки в секундах (для часовых фильмов).
+- `stride` — детектировать каждый N-й кадр (1 = все; для быстрого просмотра
+  часового фильма — 3–5).
+- `use_cache` — переиспользовать `faces.json`/`faces.npz` из проекта, если
+  отпечаток видео (путь+размер+mtime) и параметры детекции совпадают.
+  Повторный запрос тех же параметров — доли секунды (`cache_hit: true`).
 - `eps` — порог «тот же человек» (косинусная дистанция). Стандарт InsightFace
   ~0.5–0.64; для тёмных/кровавых/грязных кадров нужно **0.6–0.7**, иначе один
   персонаж дробится на несколько кластеров.
 - `min_samples` — минимум лиц в кластере (2 = лицо видно минимум дважды;
   одиночные лица уходят в `noise_faces`).
 - `crops_dir` — куда класть крап-представителя каждого персонажа
-  (по умолчанию `<dir>_characters`).
+  (по умолчанию `<проект>/crops` или `<dir>_characters`).
 - `Ответ` `characters_result`: `{frames_processed, faces_found, characters,
-  noise_faces, eps, min_samples, crops_dir, clusters[]}`; кластер:
+  noise_faces, eps, min_samples, crops_dir, cache_hit, clusters[]}`; кластер:
   `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
   (`all_frames` — полный список кадров, где встречалось лицо персонажа).
+
+### `POST /api/pipeline/frames` — извлечь кадры видео
+Извлекает кадры видео в `project_dir/frames` с заданным интервалом.
+```json
+{
+  "video": "A:\\видео\\фильм.mp4",
+  "project_dir": "A:\\видео\\фильм_проект",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "force": false,
+  "wait": true,
+  "timeout": 900
+}
+```
+- `interval` — секунд на кадр (по умолчанию 1.0).
+- `range_start`/`range_end` — окно в секундах (для часовых фильмов).
+- `force` — перезаписать уже извлечённые кадры (по умолчанию: если кадры есть
+  и отпечаток видео/параметры совпадают — пропуск, `skipped: true`).
+- Ответ `frames_result`: `{frames_dir, count, skipped}`.
+- После успешного извлечения в папке проекта пишется маркер `.project.json`
+  (отпечаток видео + параметры) — по нему UI-пайплайн показывает подтверждение
+  при смене видео в ту же папку.
 
 ### `GET /api/characters/results` — последний запуск подсчёта персонажей (кэш)
 
@@ -121,12 +164,19 @@ DBSCAN по косинусной дистанции. Один кластер = �
 ```json
 {
   "dir": "A:\\vid_tmp\\frames",
+  "video": "A:\\видео\\фильм.mp4",
+  "project_dir": "A:\\видео\\фильм_проект",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "stride": 1,
+  "use_cache": true,
   "eps": 0.7,
   "min_samples": 2,
   "det_thresh": 0.5,
   "crops_dir": null,
-  "dest_root": "A:\\vid_tmp\\datasets",
-  "select_crops": ["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
+  "dest_root": "A:\\видео\\фильм_проект\\datasets",
+  "select_crops": ["A:\\...\\character_04_from_frame_0147.jpg.jpg"],
   "select_ids": null,
   "select_frames": null,
   "select_all": false,
@@ -135,12 +185,55 @@ DBSCAN по косинусной дистанции. Один кластер = �
   "timeout": 600
 }
 ```
+- Поля проекта (`video`, `project_dir`, `interval`, `range_start/end`, `stride`,
+  `use_cache`) — те же, что у `characters/count`: если кэш детекции есть,
+  датасеты строятся за доли секунды без повторной детекции.
+- `dest_root` — по умолчанию `<проект>/datasets`.
 - Выбор персонажа: `select_ids` (1-based ID кластеров), `select_crops` (крапы —
   сопоставление по номеру исходного кадра в имени `from_frame_NNNN`),
   `select_frames` (номера кадров-представителей) или `select_all`.
 - `do_copy: false` — dry run: только список того, что будет скопировано.
 - Ответ `dataset_result`: `{dest_root, copy, eps, total_characters, datasets[]}`;
   датасет: `{label, id, crop, dest, frames, time_range_sec, files[]}`.
+
+### `POST /api/clips/cut` — нарезка клипов по персонажам
+Для каждого выбранного персонажа его лица группировруются в непрерывные
+отрезки (склейка пробелов ≤ `clip_gap_sec`), каждый отрезок расширяется на
+`clip_pad_sec` с каждой стороны и режется из видео через ffmpeg.
+```json
+{
+  "video": "A:\\видео\\фильм.mp4",
+  "project_dir": "A:\\видео\\фильм_проект",
+  "interval": 1.0,
+  "range_start": null,
+  "range_end": null,
+  "eps": 0.7,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "stride": 1,
+  "use_cache": true,
+  "select_ids": [2, 3],
+  "select_crops": null,
+  "select_frames": null,
+  "select_all": false,
+  "clip_min_sec": 0.5,
+  "clip_gap_sec": 2.0,
+  "clip_pad_sec": 0.3,
+  "clip_max": 0,
+  "concat": true,
+  "wait": true,
+  "timeout": 900
+}
+```
+- `clip_min_sec` — minLength отрезка (короткие выбрасываются); `clip_gap_sec` —
+  склеивать пробелы между лицами короче этого порога; `clip_pad_sec` — паддинг
+  с каждой стороны; `clip_max` — максимум клипов на персонажа (0 = без лимита).
+- `concat: true` — сшить все части персонажа в `<проект>/clips/character_NN/
+  character_NN_full.mp4` (concat, без пережатия).
+- Кодирование: `h264_nvenc -cq 20 -preset p5` + `aac 128k` (быстро на GPU;
+  при отсутствии NVENC — `libx264`).
+- Ответ `clips_result`: `{clips_root, video, clips_made, concatenated,
+  characters[]}`; элемент: `{id, label, parts, full}`.
 
 ### `POST /api/face/search` — поиск по лицу (вкладка «Поиск по лицу»)
 Референсное фото с лицом → косинусное сходство эмбеддингов лиц по файлам папок.
@@ -180,13 +273,41 @@ DBSCAN по косинусной дистанции. Один кластер = �
 | GET | `/api/tasks/{task_id}` | статус задачи (для running — живой прогресс) |
 | POST | `/api/tasks/cancel` | отменить активную задачу (тело `{}`) или конкретную `{"task_id": "..."}` |
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | список медиафайлов папки |
+| POST | `/api/pipeline/frames` | извлечь кадры видео в папку проекта |
 | POST | `/api/characters/count` | уникальные персонажи по кадрам (лица) |
 | GET | `/api/characters/results` | последний запуск подсчёта персонажей |
 | POST | `/api/characters/dataset` | датасеты кадров по персонажам (копирование) |
+| POST | `/api/clips/cut` | нарезка клипов по персонажам (+ склейка full.mp4) |
 | POST | `/api/face/search` | поиск по лицу по референс-фото |
 | GET | `/api/face/results` | последний поиск по лицу |
 | GET | `/media/<полный путь>` | сам файл (существующий роут UI) |
 | GET | `/thumb/<полный путь>` | миниатюра 300x300 (кэшируется по хешу контента) |
+
+## Папка проекта (вкладка «Датасеты»)
+
+Один проект = одно видео. Папка проекта — чистый вывод (исходное видео не
+копируется и не перемещается):
+
+```
+<проект>/
+  frames/            # кадры видео (интервал из настроек, по умолчанию 1 сек)
+  crops/             # крап-представитель каждого персонажа (char_NN_from_frame_X.jpg)
+  faces.json         # кэш детекции: отпечаток видео + метаданные лиц
+  faces.npz          # кэш детекции: матрица эмбеддингов
+  datasets/          # датасеты кадров по персонажам (character_NN/)
+  clips/             # клипы по персонажам (character_NN/part*.mp4, _full.mp4)
+  .project.json      # маркер: отпечаток видео (путь+размер+mtime) + параметры
+```
+
+- **Кэш детекции** — главное для часовых фильмов: повторный запуск тех же
+  параметров не пересчитывает лица (доли секунды вместо десятков секунд).
+  Ключ — отпечаток видео + параметры (интервал, det_thresh, шаг).
+- **Маркер `.project.json`** — пишется после извлечения кадров (UI и API).
+  UI-пайплайн сверяет его с выбранным видео: при смене видео в ту же папку
+  показывает диалог «Новая папка для этого видео / Очистить и обработать здесь /
+  Отмена» — чтобы датасеты и клипы разных видео не перемешались.
+- **Этапы опциональны** (чекбоксы UI): кадры → персонажи → датасеты → клипы;
+  каждый этап можно запустить отдельно.
 
 ## Typical agent workflow
 
