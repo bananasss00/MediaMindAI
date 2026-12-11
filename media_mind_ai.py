@@ -8613,6 +8613,837 @@ async def index_page():
 
     ui.timer(0.5, update_ui_logs)
 
+# ==========================================
+# 5. REST API — доступ к возможностям приложения для внешних агентов
+# ==========================================
+# Базовый префикс: /api (Swagger UI: /docs, OpenAPI-схема: /openapi.json).
+#
+# Основные возможности (соответствуют вкладкам UI):
+#   POST /api/dupes/find       — поиск дубликатов (вкладка «Дубликаты»)
+#   GET  /api/dupes/results    — результаты последнего поиска дубликатов
+#   POST /api/dupes/apply      — копировать/переместить/удалить дубликаты по группам
+#   POST /api/cluster/build    — AI сортировка/кластеризация (вкладка «AI Сортировка»)
+#   GET  /api/cluster/results  — результаты последней кластеризации
+#   POST /api/cluster/apply    — копировать/переместить/удалить кластеры
+#
+#Обслуживающие эндпоинты:
+#   GET  /api/health           — проверка живости
+#   GET  /api/status           — состояние обработки, прогресс, активная задача
+#   GET  /api/logs             — хвост лога
+#   GET  /api/options          — допустимые значения параметров (режимы, модели и т.п.)
+#   GET/POST /api/config       — чтение/слияние config.json
+#   GET  /api/tasks            — список фоновых задач
+#   GET  /api/tasks/{task_id}  — статус фоновой задачи
+#   POST /api/tasks/cancel     — отмена активной задачи (или указанной по task_id)
+#   GET  /api/files?dir=...    — список медиафайлов папки
+#   GET  /media/<path>         — сам файл (существующий эндпоинт)
+#   GET  /thumb/<path>         — миниатюра (существующий эндпоинт)
+#
+# Долгие операции (find/build/apply) выполняются в фоновом потоке и сразу
+# отдают task_id; статус — GET /api/tasks/{id}, результат — соответствующий
+# /results. В теле запроса можно передать wait=true — эндпоинт подождёт
+# завершения (не дольше timeout) и вернёт результат сразу.
+# ==========================================
+from fastapi import HTTPException
+from pydantic import BaseModel
+from typing import Any, Optional
+
+API_VERSION = '1.0'
+api_start_lock = threading.Lock()   # сериализует «проверить занятость → создать задачу → запустить поток»
+
+
+class _ApiTask:
+    """Одна фоновая задача (поиск дубликатов / кластеризация / файловая операция)."""
+    _seq = 0
+    _seq_lock = threading.Lock()
+
+    def __init__(self, kind: str, params: dict):
+        with _ApiTask._seq_lock:
+            _ApiTask._seq += 1
+            n = _ApiTask._seq
+        self.task_id = f'{kind}-{time.strftime("%Y%m%d-%H%M%S")}-{n:04d}'
+        self.kind = kind
+        self.params = params
+        self.status = 'queued'          # queued|running|done|error|cancelled
+        self.created_at = time.time()
+        self.started_at = None
+        self.finished_at = None
+        self.progress = 0.0
+        self.result = None              # JSON-совместимая полезная нагрузка
+        self.error = None
+
+    def as_dict(self, with_result=True):
+        progress = self.progress
+        extra = {}
+        if self.status == 'running':
+            # Движки пишут живой прогресс в глобальное состояние — отдаём его
+            progress = state.progress
+            extra['status_text'] = state.status_text
+        d = {
+            'task_id': self.task_id,
+            'kind': self.kind,
+            'status': self.status,
+            'params': self.params,
+            'progress': progress,
+            'created_at': self.created_at,
+            'started_at': self.started_at,
+            'finished_at': self.finished_at,
+            'error': self.error,
+        }
+        d.update(extra)
+        if with_result:
+            d['result'] = self.result
+        return d
+
+
+class _ApiTaskManager:
+    """Реестр фоновых задач API. Движки приложения не рассчитаны на параллельный
+    запуск, поэтому тяжёлая задача одна; хвост истории — на прерывание и отладку."""
+
+    def __init__(self, keep=100):
+        self._tasks = OrderedDict()
+        self._keep = keep
+        self._lock = threading.Lock()
+
+    def create(self, kind, params):
+        t = _ApiTask(kind, params)
+        with self._lock:
+            self._tasks[t.task_id] = t
+            done = [k for k, v in self._tasks.items() if v.status not in ('queued', 'running')]
+            for k in done[:max(0, len(done) - self._keep)]:
+                self._tasks.pop(k, None)
+        return t
+
+    def get(self, task_id):
+        return self._tasks.get(task_id)
+
+    def active(self):
+        for t in self._tasks.values():
+            if t.status in ('queued', 'running'):
+                return t
+        return None
+
+    def all(self):
+        return list(self._tasks.values())
+
+
+api_tasks = _ApiTaskManager()
+
+
+def _api_check_busy():
+    """Общий для всех тяжёлых эндпоинтов запрет параллельных запусков."""
+    active = api_tasks.active()
+    if active is not None:
+        raise HTTPException(status_code=409, detail=(
+            f'Уже выполняется задача {active.task_id} ({active.kind}). '
+            'Дождитесь завершения или отмените: POST /api/tasks/cancel'))
+    if state.is_processing:
+        raise HTTPException(status_code=409, detail=(
+            'Интерфейс уже обрабатывает данные (is_processing). '
+            'Дождитесь завершения или нажмите ПРЕРВАТЬ в UI.'))
+
+
+async def _api_wait_for_task(task, timeout):
+    deadline = time.time() + max(1.0, float(timeout))
+    while task.status in ('queued', 'running') and time.time() < deadline:
+        await asyncio.sleep(0.2)
+    return task.status not in ('queued', 'running')
+
+
+def _api_dirs_to_str(dirs):
+    """Список папок (или строка с переносами строк) -> строка для движков."""
+    if isinstance(dirs, str):
+        return '\n'.join(d.strip() for d in dirs.replace('\r', '\n').split('\n') if d.strip())
+    if isinstance(dirs, (list, tuple)):
+        return '\n'.join(str(d).strip() for d in dirs if str(d).strip())
+    return ''
+
+
+def _api_file_info(paths):
+    """Пакетные метаданные файлов: таблица files БД + os.stat как фолбэк."""
+    info = {}
+    try:
+        c = search_engine.db_cache.conn.cursor()
+        for i in range(0, len(paths), 900):
+            chunk = paths[i:i + 900]
+            ph = ','.join(['?'] * len(chunk))
+            c.execute(f'SELECT path, hash, size_mb, width, height, mtime FROM files WHERE path IN ({ph})', chunk)
+            for row in c.fetchall():
+                info[row[0]] = row[1:]
+    except Exception:
+        pass
+    out = []
+    for p in paths:
+        meta = info.get(p)
+        rec = {'path': p, 'name': os.path.basename(p)}
+        if meta:
+            rec['hash'], rec['size_mb'], rec['width'], rec['height'], rec['mtime'] = meta
+        else:
+            rec['hash'] = None
+            rec['size_mb'] = None
+            rec['width'] = None
+            rec['height'] = None
+            rec['mtime'] = None
+        try:
+            st = os.stat(p)
+            rec['exists'] = True
+            if rec['size_mb'] is None:
+                rec['size_mb'] = round(st.st_size / 1048576, 3)
+            if rec['mtime'] is None:
+                rec['mtime'] = st.st_mtime
+        except OSError:
+            rec['exists'] = False
+        out.append(rec)
+    return out
+
+
+def _api_serialize_groups(groups, page, per_page, max_files, full, item_key='groups'):
+    """Постраничная сериализация групп/кластеров с метаданными файлов."""
+    total_groups = len(groups)
+    total_files = sum(len(g['paths']) for g in groups)
+    start = max(0, (page - 1) * per_page)
+    page_groups = groups[start:start + per_page]
+    items = []
+    for g in page_groups:
+        paths = g['paths']
+        shown = paths if full else paths[:max_files]
+        items.append({
+            'name': g['name'],
+            'count': len(paths),
+            'truncated': (not full) and len(paths) > len(shown),
+            'files': _api_file_info(shown),
+        })
+    return {
+        item_key: items,
+        'total_groups': total_groups,
+        'total_files': total_files,
+        'page': page,
+        'per_page': per_page,
+        'pages': max(1, math.ceil(total_groups / per_page)),
+    }
+
+
+def _api_best_of_group(paths):
+    """Лучший файл группы (макс. разрешение, затем размер) — тот же критерий,
+    что и авто-выбора «худшие дубликаты» в UI."""
+    info = {}
+    try:
+        c = search_engine.db_cache.conn.cursor()
+        for i in range(0, len(paths), 900):
+            chunk = paths[i:i + 900]
+            ph = ','.join(['?'] * len(chunk))
+            c.execute(f'SELECT path, size_mb, width, height FROM files WHERE path IN ({ph})', chunk)
+            for row in c.fetchall():
+                info[row[0]] = (row[2] or 0, row[3] or 0, row[4] or 0)
+    except Exception:
+        pass
+
+    def score(p):
+        size_mb, w, h = info.get(p, (0, 0, 0))
+        return (w * h, size_mb, p)
+
+    try:
+        return max(paths, key=score)
+    except ValueError:
+        return paths[0]
+
+
+def _api_refresh_gallery(kind):
+    """Перерисовать галерею вкладки, если страница UI когда-либо открывалась."""
+    try:
+        ref = _dupes_gallery_ref if kind == 'dupes' else _cluster_gallery_ref
+        if ref is not None:
+            ref.refresh()
+    except Exception:
+        pass
+
+
+def _api_bump_phys_memo():
+    """Инвалидация мемо физической фильтрации галереи после перемещений/удалений."""
+    memo = getattr(state, '_phys_filter_memo', None)
+    if memo is not None:
+        try:
+            memo['ver'] += 1
+        except Exception:
+            pass
+
+
+# ---------- Воркеры фоновых потоков ----------
+
+def _api_dupes_worker(task, params, exts):
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    state.dupes_results = []
+    state.sel_dupes.clear()
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        state.add_log(f"[API] Запуск поиска дубликатов. Режим: {params['mode']}, папки: {params['dirs_count']}")
+        if params['mode'] == 'exact':
+            res = dupes_engine.find_exact(params['dirs'], exts)
+        else:
+            res = dupes_engine.find_similar(params['dirs'], exts, params['threshold'], params['video_frames'])
+        groups = [{'name': f'Group_{i + 1:03d}', 'paths': g} for i, g in enumerate(res)]
+        state.dupes_results = groups
+        for g in groups:
+            for p in g['paths']:
+                state.sel_dupes[p] = False
+        task.result = {
+            'groups': len(groups),
+            'files': sum(len(g['paths']) for g in groups),
+            'results_url': '/api/dupes/results',
+        }
+        state.add_log(f"[API] ✅ Поиск дубликатов завершён: групп {len(groups)}, файлов {task.result['files']}")
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка поиска дубликатов: {e}')
+    finally:
+        state.is_processing = False
+        state.progress = 1.0
+        task.finished_at = time.time()
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+def _api_cluster_worker(task, params, exts):
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    state.cluster_results = []
+    state.sel_cluster.clear()
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        state.add_log('[API] Начат процесс AI сортировки...')
+        # Освобождаем VRAM от моделей других движков (как в UI-кнопке запуска)
+        tag_engine.unload()
+        aesthetic_engine.unload()
+        nsfw_engine.unload()
+        face_engine.unload()
+        search_engine._unload_rerank_model()
+        res = cluster_engine.build_clusters(
+            params['dirs'], exts, params['algo'], params['k'], params['eps'],
+            params['emb_model'], params['emb_size'], params['batch_size'],
+            params['video_frames'], params['quant_mode'], params['align_domains'],
+            params['eps_auto'])
+        state.cluster_results = res
+        for c in res:
+            for p in c['paths']:
+                state.sel_cluster[p] = False
+        task.result = {
+            'clusters': len(res),
+            'files': sum(len(c['paths']) for c in res),
+            'results_url': '/api/cluster/results',
+        }
+        state.add_log(f"[API] ✅ AI сортировка завершена: кластеров {len(res)}, файлов {task.result['files']}")
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка AI сортировки: {e}')
+    finally:
+        state.is_processing = False
+        state.progress = 1.0
+        task.finished_at = time.time()
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+def _api_apply_worker(task, kind, action, dest, mode, explicit_paths, group_names):
+    import ctypes
+    com_initialized = False
+    if os.name == 'nt':
+        try:
+            ctypes.windll.ole32.CoInitialize(None)
+            com_initialized = True
+        except Exception:
+            pass
+    state.is_processing = True
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        results = state.dupes_results if kind == 'dupes' else state.cluster_results
+        sel = state.sel_dupes if kind == 'dupes' else state.sel_cluster
+        targets = []
+        for gi, g in enumerate(results):
+            if group_names and g['name'] not in group_names and str(gi) not in group_names:
+                continue
+            targets.append(g)
+        plan = []
+        for g in targets:
+            paths = list(g['paths'])
+            if mode == 'paths':
+                chosen = [p for p in paths if p in explicit_paths]
+            elif mode == 'all':
+                chosen = paths
+            else:  # auto: лучший файл (макс. разрешение/размер) оставляем, работаем с остальными
+                best = _api_best_of_group(paths)
+                chosen = [p for p in paths if p != best]
+            for p in chosen:
+                plan.append((g['name'], p))
+
+        success = 0
+        errors = []
+        touched = set()
+        for group_name, p in plan:
+            try:
+                if action == 'delete':
+                    send2trash(os.path.normpath(p))
+                    search_engine.db_cache.remove_paths([p])
+                    touched.add(p)
+                    success += 1
+                    continue
+                dest_folder = os.path.join(dest, group_name)
+                os.makedirs(dest_folder, exist_ok=True)
+                dst = os.path.join(dest_folder, os.path.basename(p))
+                if os.path.abspath(p) == os.path.abspath(dst):
+                    continue
+                if action == 'copy':
+                    shutil.copy2(p, dst)
+                else:  # move
+                    shutil.move(p, dst)
+                    touched.add(p)
+                success += 1
+            except Exception as e:
+                errors.append({'path': p, 'error': f'{type(e).__name__}: {e}'})
+
+        # Обновление состояния — та же семантика, что у UI-кнопок вкладки
+        if action != 'copy' and touched:
+            new_groups = []
+            for g in results:
+                new_paths = [p for p in g['paths'] if p not in touched]
+                if kind == 'dupes':
+                    if len(new_paths) > 1:
+                        new_groups.append({'name': g['name'], 'paths': new_paths})
+                else:
+                    if new_paths:
+                        new_groups.append({'name': g['name'], 'paths': new_paths})
+            if kind == 'dupes':
+                state.dupes_results = new_groups
+            else:
+                state.cluster_results = new_groups
+            for p in touched:
+                sel.pop(p, None)
+            _api_bump_phys_memo()
+
+        state.add_log(f'[API] {kind}/{action}: успешно {success}, ошибок {len(errors)}, затронуто {len(touched)}')
+        task.result = {
+            'action': action,
+            'planned': len(plan),
+            'success': success,
+            'errors': errors,
+            'touched_paths': sorted(touched),
+        }
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка применения операции ({kind}/{action}): {e}')
+    finally:
+        state.is_processing = False
+        task.finished_at = time.time()
+        if com_initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+# ---------- Модели запросов ----------
+
+class DupesFindRequest(BaseModel):
+    dirs: Any = None                    # список папок или строка с переносами строк
+    mode: str = 'similar'               # exact | similar (pHash)
+    threshold: int = 15                 # порог Хэмминга для similar (0-63)
+    video_frames: str = '3 кадра (0%, 50%, 100%)'
+    images: bool = True
+    videos: bool = False
+    wait: bool = False
+    timeout: float = 900
+    save_config: bool = False
+
+
+class ClusterBuildRequest(BaseModel):
+    dirs: Any = None
+    algo: str = 'DBSCAN'                # DBSCAN | K-Means
+    k: int = 40                         # число кластеров для K-Means
+    eps: float = 0.4                    # DBSCAN eps (ручной)
+    eps_auto: bool = True               # авто-подбор eps по k-distance
+    emb_model: Optional[str] = None     # по умолчанию — из config.json
+    emb_size: int = 512
+    batch_size: int = 16
+    video_frames: int = 4
+    quant_mode: str = 'None'            # None | 8-bit | 4-bit
+    align_domains: bool = True
+    images: bool = True
+    videos: bool = False
+    wait: bool = False
+    timeout: float = 1800
+    save_config: bool = False
+
+
+class ApplyRequest(BaseModel):
+    action: str                         # copy | move | delete
+    dest: Optional[str] = None          # обязателен для copy/move
+    mode: str = 'auto'                  # auto (оставить лучший) | all | paths
+    paths: Optional[list] = None        # для mode=paths
+    groups: Optional[list] = None       # имена/индексы групп (по умолчанию — все)
+    wait: bool = True
+    timeout: float = 600
+
+
+# ---------- Эндпоинты: дубликаты ----------
+
+@app.post('/api/dupes/find')
+async def api_dupes_find(req: DupesFindRequest):
+    mode_raw = (req.mode or 'similar').strip().lower()
+    if mode_raw in ('exact', 'hash', 'точный', 'точное'):
+        mode = 'exact'
+    elif mode_raw in ('similar', 'phash', 'похожие'):
+        mode = 'similar'
+    else:
+        raise HTTPException(400, 'mode должен быть exact или similar')
+    dirs_str = _api_dirs_to_str(req.dirs)
+    if not dirs_str:
+        raise HTTPException(400, 'dirs: укажите список папок или строку с переносами строк')
+    missing = [d for d in dirs_str.split('\n') if not os.path.isdir(d)]
+    if len(missing) == len(dirs_str.split('\n')):
+        raise HTTPException(400, f'Ни одна папка не существует: {missing[:3]}')
+    exts = []
+    if req.images:
+        exts.extend(SUPPORTED_IMAGES)
+    if req.videos:
+        exts.extend(SUPPORTED_VIDEOS)
+    if not exts:
+        raise HTTPException(400, 'Выберите хотя бы один тип файлов: images/videos')
+    params = {
+        'dirs': dirs_str,
+        'mode': mode,
+        'threshold': max(0, min(63, int(req.threshold))),
+        'video_frames': req.video_frames,
+        'images': req.images,
+        'videos': req.videos,
+        'dirs_count': len(dirs_str.split('\n')),
+    }
+    if req.save_config:
+        save_config({
+            'dupes_dir': dirs_str,
+            'dupes_mode': 'Точные (Быстрый Хеш)' if mode == 'exact' else 'Похожие картинки и ВИДЕО (pHash)',
+            'phash_threshold': params['threshold'],
+            'dupes_video_frames': req.video_frames,
+            'chk_img_dupes': req.images,
+            'chk_vid_dupes': req.videos,
+        })
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create('dupes-find', params)
+        state.is_processing = True   # закрываем гонку до старта потока
+        threading.Thread(target=_api_dupes_worker, args=(task, params, tuple(exts)),
+                         daemon=True, name='api-dupes-find').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            _api_refresh_gallery('dupes')
+            out['results_page'] = _api_serialize_groups(state.dupes_results, 1, 20, 100, False, 'groups')
+        return out
+    return task.as_dict(with_result=False)
+
+
+@app.get('/api/dupes/results')
+def api_dupes_results(page: int = 1, per_page: int = 20, max_files: int = 500, full: bool = False):
+    return _api_serialize_groups(
+        state.dupes_results,
+        max(1, page), max(1, min(per_page, 200)), max(1, min(max_files, 10000)), full, 'groups')
+
+
+@app.post('/api/dupes/apply')
+async def api_dupes_apply(req: ApplyRequest):
+    return await _api_apply_run('dupes', req)
+
+
+# ---------- Эндпоинты: AI сортировка (кластеризация) ----------
+
+@app.post('/api/cluster/build')
+async def api_cluster_build(req: ClusterBuildRequest):
+    algo_raw = (req.algo or 'DBSCAN').strip().lower()
+    if algo_raw in ('k-means', 'kmeans', 'кминс'):
+        algo = 'K-Means'
+    elif algo_raw in ('dbscan', 'дbscan'):
+        algo = 'DBSCAN'
+    else:
+        raise HTTPException(400, 'algo должен быть DBSCAN или K-Means')
+    quant = (req.quant_mode or 'None').strip()
+    if quant not in ('None', '8-bit', '4-bit'):
+        raise HTTPException(400, 'quant_mode должен быть None | 8-bit | 4-bit')
+    emb_model = req.emb_model or load_config().get('cluster_emb_model') or 'Qwen/Qwen3-VL-Embedding-2B'
+    dirs_str = _api_dirs_to_str(req.dirs)
+    if not dirs_str:
+        raise HTTPException(400, 'dirs: укажите список папок или строку с переносами строк')
+    missing = [d for d in dirs_str.split('\n') if not os.path.isdir(d)]
+    if len(missing) == len(dirs_str.split('\n')):
+        raise HTTPException(400, f'Ни одна папка не существует: {missing[:3]}')
+    exts = []
+    if req.images:
+        exts.extend(SUPPORTED_IMAGES)
+    if req.videos:
+        exts.extend(SUPPORTED_VIDEOS)
+    if not exts:
+        raise HTTPException(400, 'Выберите хотя бы один тип файлов: images/videos')
+    params = {
+        'dirs': dirs_str,
+        'algo': algo,
+        'k': max(1, int(req.k)),
+        'eps': float(req.eps),
+        'eps_auto': bool(req.eps_auto),
+        'emb_model': emb_model,
+        'emb_size': max(64, int(req.emb_size)),
+        'batch_size': max(1, int(req.batch_size)),
+        'video_frames': max(1, int(req.video_frames)),
+        'quant_mode': quant,
+        'align_domains': bool(req.align_domains),
+        'dirs_count': len(dirs_str.split('\n')),
+    }
+    if req.save_config:
+        save_config({
+            'cluster_dir': dirs_str,
+            'cluster_algo': algo,
+            'cluster_k': params['k'],
+            'cluster_eps': params['eps'],
+            'cluster_eps_auto': params['eps_auto'],
+            'chk_img_cluster': req.images,
+            'chk_vid_cluster': req.videos,
+            'cluster_emb_model': emb_model,
+            'chk_align_domains': params['align_domains'],
+        })
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create('cluster-build', params)
+        state.is_processing = True   # закрываем гонку до старта потока
+        threading.Thread(target=_api_cluster_worker, args=(task, params, tuple(exts)),
+                         daemon=True, name='api-cluster-build').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            _api_refresh_gallery('cluster')
+            out['results_page'] = _api_serialize_groups(state.cluster_results, 1, 20, 100, False, 'clusters')
+        return out
+    return task.as_dict(with_result=False)
+
+
+@app.get('/api/cluster/results')
+def api_cluster_results(page: int = 1, per_page: int = 20, max_files: int = 500, full: bool = False):
+    return _api_serialize_groups(
+        state.cluster_results,
+        max(1, page), max(1, min(per_page, 200)), max(1, min(max_files, 10000)), full, 'clusters')
+
+
+@app.post('/api/cluster/apply')
+async def api_cluster_apply(req: ApplyRequest):
+    return await _api_apply_run('cluster', req)
+
+
+# ---------- Общий apply (для обеих вкладок) ----------
+
+async def _api_apply_run(kind, req: ApplyRequest):
+    action = (req.action or '').strip().lower()
+    if action not in ('copy', 'move', 'delete'):
+        raise HTTPException(400, 'action должен быть copy | move | delete')
+    mode = (req.mode or 'auto').strip().lower()
+    if mode not in ('auto', 'all', 'paths'):
+        raise HTTPException(400, 'mode должен быть auto | all | paths')
+    if mode == 'paths' and not req.paths:
+        raise HTTPException(400, 'mode=paths требует список paths')
+    if action in ('copy', 'move') and not req.dest:
+        raise HTTPException(400, 'dest обязателен для action=copy/move')
+    if action in ('copy', 'move') and req.dest:
+        try:
+            os.makedirs(req.dest, exist_ok=True)
+        except Exception as e:
+            raise HTTPException(400, f'Не удалось создать dest {req.dest}: {e}')
+    results = state.dupes_results if kind == 'dupes' else state.cluster_results
+    if not results:
+        raise HTTPException(409, f'Нет результатов ({kind}). Сначала выполните поиск/кластеризацию.')
+    params = {
+        'action': action,
+        'dest': req.dest,
+        'mode': mode,
+        'groups': req.groups,
+        'paths_count': len(req.paths) if req.paths else 0,
+    }
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create(f'{kind}-apply', params)
+        state.is_processing = True   # закрываем гонку до старта потока
+        threading.Thread(target=_api_apply_worker,
+                         args=(task, kind, action, req.dest, mode, set(req.paths or []), req.groups),
+                         daemon=True, name='api-apply').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            _api_refresh_gallery(kind)
+            remaining = state.dupes_results if kind == 'dupes' else state.cluster_results
+            out['remaining'] = {
+                'groups': len(remaining),
+                'files': sum(len(g['paths']) for g in remaining),
+            }
+        return out
+    return task.as_dict(with_result=False)
+
+
+# ---------- Обслуживающие эндпоинты ----------
+
+@app.get('/api/health')
+def api_health():
+    return {'ok': True, 'app': 'MediaMind AI', 'api_version': API_VERSION, 'time': time.time()}
+
+
+# Swagger UI и OpenAPI-схема: NiceGUI создаёт FastAPI с docs_url=None, поэтому
+# регистрируем документации явно (иначе /docs и /openapi.json отдают 404/HTML).
+@app.get('/api/openapi.json', include_in_schema=False)
+def api_openapi_schema():
+    from fastapi.openapi.utils import get_openapi
+    routes = [r for r in app.routes if getattr(r, 'path', '').startswith('/api')]
+    return get_openapi(title='MediaMind AI API', version=API_VERSION, routes=routes)
+
+
+@app.get('/api/docs', include_in_schema=False)
+def api_docs():
+    from fastapi.openapi.docs import get_swagger_ui_html
+    return get_swagger_ui_html(openapi_url='/api/openapi.json', title='MediaMind AI API')
+
+
+@app.get('/api/status')
+def api_status():
+    active = api_tasks.active()
+    return {
+        'is_processing': state.is_processing,
+        'progress': state.progress,
+        'status_text': state.status_text,
+        'active_task': active.as_dict(with_result=False) if active else None,
+        'dupes': {
+            'groups': len(state.dupes_results),
+            'files': sum(len(g['paths']) for g in state.dupes_results),
+        },
+        'cluster': {
+            'clusters': len(state.cluster_results),
+            'files': sum(len(c['paths']) for c in state.cluster_results),
+        },
+        'server_time': time.time(),
+    }
+
+
+@app.get('/api/logs')
+def api_logs(limit: int = 100):
+    limit = max(1, min(limit, 5000))
+    return {'lines': list(state.full_log_history)[-limit:]}
+
+
+@app.get('/api/options')
+def api_options():
+    return {
+        'dupes_modes': {
+            'exact': 'Точные (Быстрый Хеш) — совпадение по контент-хешу',
+            'similar': 'Похожие картинки и ВИДЕО (pHash) — по перцептивному хешу',
+        },
+        'video_frames_modes': [
+            '1 кадр (Самое начало 0%)',
+            '1 кадр (Середина 50%)',
+            '3 кадра (0%, 50%, 100%)',
+            '5 кадров (Равномерно)',
+            '10 кадров (Равномерно)',
+        ],
+        'cluster_algos': ['DBSCAN', 'K-Means'],
+        'embedding_models': ALL_EMBEDDING_MODELS,
+        'quant_modes': ['None', '8-bit', '4-bit'],
+        'image_exts': list(SUPPORTED_IMAGES),
+        'video_exts': list(SUPPORTED_VIDEOS),
+        'text_exts': list(SUPPORTED_TEXTS),
+        'apply_actions': ['copy', 'move', 'delete'],
+        'apply_modes': {
+            'auto': 'оставить лучший файл группы (макс. разрешение/размер), остальное — в действие',
+            'all': 'все файлы групп',
+            'paths': 'только указанные пути',
+        },
+    }
+
+
+@app.get('/api/config')
+def api_config_get():
+    return load_config()
+
+
+@app.post('/api/config')
+def api_config_set(updates: dict):
+    if not isinstance(updates, dict):
+        raise HTTPException(400, 'Тело запроса — JSON-объект с полями конфиг-а')
+    save_config(updates)
+    return {'ok': True, 'config': load_config()}
+
+
+@app.get('/api/tasks')
+def api_tasks_list():
+    return {'tasks': [t.as_dict(with_result=False) for t in reversed(api_tasks.all())]}
+
+
+@app.get('/api/tasks/{task_id}')
+def api_task_get(task_id: str):
+    t = api_tasks.get(task_id)
+    if t is None:
+        raise HTTPException(404, 'Задача не найдена')
+    return t.as_dict()
+
+
+@app.post('/api/tasks/cancel')
+def api_tasks_cancel(body: Optional[dict] = None):
+    task_id = (body or {}).get('task_id')
+    if task_id:
+        t = api_tasks.get(task_id)
+        if t is None:
+            raise HTTPException(404, 'Задача не найдена')
+        if t.status not in ('queued', 'running'):
+            return {'ok': True, 'task_id': task_id, 'status': t.status, 'note': 'Задача уже завершена'}
+        search_engine.cancel()
+        state.is_processing = False
+        t.status = 'cancelled'
+        t.finished_at = time.time()
+        state.add_log(f'[API] 🛑 Задача отменена: {task_id}')
+        return {'ok': True, 'task_id': task_id, 'status': 'cancelled'}
+    active = api_tasks.active()
+    if active is None:
+        return {'ok': True, 'cancelled': None, 'note': 'Активных задач нет'}
+    search_engine.cancel()
+    state.is_processing = False
+    active.status = 'cancelled'
+    active.finished_at = time.time()
+    state.add_log(f'[API] 🛑 Отменена активная задача: {active.task_id}')
+    return {'ok': True, 'cancelled': active.task_id}
+
+
+@app.get('/api/files')
+def api_files(dir: str, type: str = 'all', limit: int = 5000):
+    if not dir or not os.path.isdir(dir):
+        raise HTTPException(400, f'Укажите существующую папку: ?dir=C:\\путь')
+    t = (type or 'all').strip().lower()
+    if t in ('image', 'images', 'img', 'картинк'):
+        exts = SUPPORTED_IMAGES
+    elif t in ('video', 'videos', 'видео', 'видео'):
+        exts = SUPPORTED_VIDEOS
+    elif t in ('text', 'txt', 'текст'):
+        exts = SUPPORTED_TEXTS
+    else:
+        exts = SUPPORTED_IMAGES + SUPPORTED_VIDEOS + SUPPORTED_TEXTS
+    files = search_engine.files_cache.list_files(dir)
+    if files is None:
+        files = []
+        for root, _, fnames in os.walk(dir):
+            for fn in fnames:
+                files.append(os.path.join(root, fn))
+    files = sorted(f for f in files if f.lower().endswith(exts))
+    total = len(files)
+    files = files[:max(1, min(limit, 100000))]
+    return {'dir': dir, 'type': t, 'total': total, 'returned': len(files), 'files': files}
+
+
 if __name__ in {"__main__", "__mp_main__"}:
     parser = argparse.ArgumentParser(description="AI Media Organizer Pro")
     parser.add_argument('--server-only', action='store_true', help='Запустить в режиме сервера (без локального окна)')
