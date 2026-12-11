@@ -1847,11 +1847,38 @@ def _fmt_eta(sec):
     m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
+_BENCH_LOCK = threading.Lock()
+_BENCH_JSONL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'benchmarks.jsonl')
+_BENCH_TABS = (('Умный поиск', 'Search'), ('Эстетика', 'Aesthetic'), ('NSFW', 'NSFW'),
+               ('Лица', 'Face'), ('Теги', 'Tags'), ('pHash', 'Dupes'), ('Дубликаты', 'Dupes'),
+               ('AI сортировка', 'Cluster'), ('Индексатор', 'Cache'), ('Датасеты', 'Chars'))
+
+
+def _bench_jsonl(rec):
+    """Machine-readable benchmark record appended to benchmarks.jsonl next to the app."""
+    try:
+        with _BENCH_LOCK:
+            with open(_BENCH_JSONL_PATH, 'a', encoding='utf-8') as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
+def _bench_line(tab, op, count, unit, t0):
+    """Human-readable benchmark line in the program log + jsonl record."""
+    el = max(1e-6, time.time() - t0)
+    rate = (float(count) / el) if count else 0.0
+    state.add_log(f"[Бенчмарк] {tab}: {op} — {count} {unit} за {el:.1f} с, {rate:.1f} {unit}/с")
+    _bench_jsonl({'ts': datetime.datetime.now().isoformat(timespec='seconds'),
+                  'tab': tab, 'op': op, 'count': int(count), 'unit': unit,
+                  'seconds': round(el, 2), 'rate': round(rate, 2)})
+
+
 class _SpeedMeter:
     """Замер скорости индексации: живая скорость + ETA в строке статуса,
     периодические замеры в лог (раз в log_interval секунд) и финальная сводка.
     Позволяет честно сравнивать настройки (батч, разрешение, кадры) по 'файл/с'."""
-    def __init__(self, total, label, unit="файл", log_interval=5.0):
+    def __init__(self, total, label, unit="файл", log_interval=5.0, tab=None):
         self.total = max(0, int(total))
         self.label = label
         self.unit = unit
@@ -1862,6 +1889,7 @@ class _SpeedMeter:
         self._phase_sec = {}     # фазы main-потока: 'инференс' (encode+синк .cpu()), 'БД'
         self._batches = 0        # вызовов encode() было
         self._batch_items = 0    # суммарно элементов в них (для среднего фактического батча)
+        self.tab = tab
 
     def tick(self, n=1):
         self.done += n
@@ -1920,12 +1948,22 @@ class _SpeedMeter:
             return ""
 
     def finish(self, cancelled=False):
+        if getattr(self, '_finished', False):
+            return
+        self._finished = True
         el = time.monotonic() - self.t0
-        if self.done and el > 0.5:
+        if self.done and el > 0.005:
             rate = self.done / el
             _r = f"{rate:.1f}" if rate < 100 else f"{rate:.0f}"
             _b = f", батч ~{max(1, round(self._batch_items / self._batches))}" if self._batches else ""
             state.add_log(f"{'⏹' if cancelled else '✅'} {self.label}: готово {self.done} за {_fmt_eta(el)} (средняя {_r} {self.unit}/с{_b})")
+            _tab = self.tab or next((t for p, t in _BENCH_TABS if self.label.startswith(p)), '—')
+            state.add_log(f"[Бенчмарк] {_tab}: {self.label} — {self.done} {self.unit} за {el:.1f} с, {rate:.1f} {self.unit}/с")
+            _bench_jsonl({'ts': datetime.datetime.now().isoformat(timespec='seconds'),
+                          'tab': _tab, 'op': self.label, 'count': int(self.done), 'unit': self.unit,
+                          'seconds': round(el, 2), 'rate': round(rate, 2),
+                          'cancelled': bool(cancelled),
+                          'phases': {k: round(v, 2) for k, v in self._phase_sec.items()}})
 
 
 
@@ -2456,6 +2494,7 @@ class SearchEngine:
 
         self.log(f"ИИ обработка новых файлов: {len(paths_needing_features)} шт...")
         processed_count, total = 0, len(paths_needing_features)
+        _meter = _SpeedMeter(total, "Умный поиск (эмбеддинги)", tab="Search")
         preload_chunk = max(64, batch_size * 4) 
         
         # ФИКС СКОРОСТИ: слияние size-bucket'ов чанка в один список (сортировка по площади) —
@@ -2500,6 +2539,7 @@ class SearchEngine:
                 if c_weight + weight > batch_size and len(c_docs) > 0:
                     _flush_batch(c_paths, c_docs)
                     processed_count += len(c_paths)
+                    _meter.tick(len(c_paths))
                     self.progress(0.1 + 0.7 * (processed_count / total), f"Инференс ({processed_count}/{total})...")
                     c_paths, c_docs, c_weight = [],[], 0
 
@@ -2510,8 +2550,10 @@ class SearchEngine:
             if len(c_docs) > 0 and not self.cancel_flag:
                 _flush_batch(c_paths, c_docs)
                 processed_count += len(c_paths)
+                _meter.tick(len(c_paths))
                 self.progress(0.1 + 0.7 * (processed_count / total), f"Инференс ({processed_count}/{total})...")
 
+        _meter.finish(cancelled=self.cancel_flag)
         results_phase1.sort(key=lambda x: x[0], reverse=True)
         return results_phase1[:top_k]
 
@@ -2545,6 +2587,7 @@ class SearchEngine:
             
             chunk_size = 16
             processed, len_total = 0, len(docs_to_compute)
+            _meter_rr = _SpeedMeter(len_total, "Умный поиск (ранжирование)", tab="Search")
             for i in range(0, len_total, chunk_size):
                 if self.cancel_flag: break
                 c_docs, c_paths = docs_to_compute[i:i+chunk_size], paths_to_compute[i:i+chunk_size]
@@ -2559,9 +2602,11 @@ class SearchEngine:
                 self.db_cache.save_rerank_scores_batch(cache_key, raw_query, score_rows)
                 
                 processed += len(c_docs)
+                _meter_rr.tick(len(c_docs))
                 self.progress(0.8 + 0.2 * (processed / len_total), f"Rerank ({processed}/{len_total})...")
 
         final_results.sort(key=lambda x: x[0], reverse=True)
+        if '_meter_rr' in locals(): _meter_rr.finish()
         return final_results
 
 # ==========================================
@@ -2787,6 +2832,7 @@ class AestheticEngine:
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_frame_counts, batch_paths = [], [],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
         _meter_vid.finish(cancelled=not state.is_processing)
 
         results.sort(key=lambda x: x[0], reverse=True)
@@ -3039,6 +3085,7 @@ class NsfwEngine:
                     except Exception as e: state.add_log(f"Ошибка инференса: {e}")
                     batch_images, batch_frame_counts, batch_paths = [], [],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
         _meter_vid.finish(cancelled=not state.is_processing)
 
         results.sort(key=lambda x: x[0], reverse=True)
@@ -3844,6 +3891,7 @@ class TagEngine:
                 
                 batch_images, batch_frame_counts, batch_paths = [], [],[]
 
+        _meter_img.finish(cancelled=not state.is_processing)
         _meter_vid.finish(cancelled=not state.is_processing)
         _vpool.shutdown(wait=False)
 
@@ -4085,6 +4133,7 @@ class DuplicatesEngine:
         results = [paths for paths in groups.values() if len(paths) > 1]
         results.sort(key=lambda g: len(g), reverse=True)
         for g in results: g.sort()
+        _meter_phash.finish(cancelled=not state.is_processing)
         return results
 
 def _auto_eps_kdistance(X_fit):
@@ -4133,6 +4182,7 @@ class ClusteringEngine:
             raise Exception("Установите библиотеку scikit-learn: pip install scikit-learn")
 
         files = self.se._gather_files(dir_paths, allowed_exts)
+        self.last_meter = _SpeedMeter(len(files), "AI сортировка (эмбеддинги)", tab="Cluster")
         path_to_hash = self.db_cache.get_or_create_hashes(files)
         
         cache_key = emb_model_name if emb_size == 512 else f"{emb_model_name}_{emb_size}"
@@ -4187,6 +4237,7 @@ class ClusteringEngine:
             for i in range(0, len(missing_paths), chunk_size):
                 chunk_paths = missing_paths[i:i+chunk_size]
                 chunk_hashes =[path_to_hash[p] for p in chunk_paths]
+                self.last_meter.tick(len(chunk_paths))
                 ph = ','.join(['?']*len(chunk_hashes))
                 c.execute(f"SELECT hash, features FROM emb_cache WHERE model=? AND hash IN ({ph})",[cache_key] + chunk_hashes)
                 for row in c.fetchall():
@@ -4341,6 +4392,7 @@ class ClusteringEngine:
 
             results.append({"name": name, "paths": paths})
 
+        self.last_meter.finish(cancelled=not state.is_processing)
         results.sort(key=lambda x: len(x["paths"]), reverse=True)
         return results
         
@@ -6864,8 +6916,12 @@ async def index_page():
     # --- Этапы пайплайна (синхронные функции для run.io_bound) ---
 
     def _chars_stage_frames(cfgd, ff, force=False):
-        return _chars_extract_frames(cfgd['video'], cfgd['project'], cfgd['interval'],
-                                     cfgd['range_start'], cfgd['range_end'], ff, force=force)
+        t0 = time.time()
+        res = _chars_extract_frames(cfgd['video'], cfgd['project'], cfgd['interval'],
+                                    cfgd['range_start'], cfgd['range_end'], ff, force=force)
+        _bench_line('Chars', 'извлечение кадров',
+                    res[0] if isinstance(res, tuple) else len(res), 'кадров', t0)
+        return res
 
     def _chars_stage_chars(cfgd):
         dirs = _chars_project_dirs(cfgd['project'])
@@ -6873,7 +6929,8 @@ async def index_page():
         if not os.path.isdir(frames_dir) or not any(
                 f.lower().endswith(SUPPORTED_IMAGES) for f in os.listdir(frames_dir)):
             raise Exception('Кадров нет — сначала выполните этап «Извлечь кадры»')
-        return _api_characters_analyze(
+        t0 = time.time()
+        res = _api_characters_analyze(
             frames_dir, cfgd['eps'], cfgd['min_samples'], cfgd['det_thresh'], 0,
             dirs['crops'], stride=cfgd['stride'],
             cache_dir=cfgd['project'] if cfgd['use_cache'] else None,
@@ -6881,20 +6938,33 @@ async def index_page():
                                        cfgd['range_start'], cfgd['range_end'], 0),
             frame_offset=float(cfgd['range_start'] or 0),
             frame_interval=cfgd['interval'])
+        try:
+            _n_chars = len(res['clusters'])
+        except Exception:
+            _n_chars = 1
+        _bench_line('Chars', 'анализ персонажей', _n_chars, 'персонажей', t0)
+        return res
 
     def _chars_stage_datasets(cfgd, clusters):
         dest_root = _chars_project_dirs(cfgd['project'])['datasets']
         os.makedirs(dest_root, exist_ok=True)
         _chars_clear_char_subdirs(dest_root)
-        return _chars_datasets_worker(clusters, dest_root,
-                                      sort_similarity=state.chars_ds_sort_similarity)
+        t0 = time.time()
+        res = _chars_datasets_worker(clusters, dest_root,
+                                     sort_similarity=state.chars_ds_sort_similarity)
+        _bench_line('Chars', 'сбор датасетов', res if isinstance(res, int) else 0, 'файлов', t0)
+        return res
 
     def _chars_stage_clips(cfgd, ff, clusters):
         clips_root = _chars_project_dirs(cfgd['project'])['clips']
         os.makedirs(clips_root, exist_ok=True)
         # Готовые части не перезаписываются: прерванный прогон продолжается
         # Только части; склейка в full.mp4 — отдельная кнопка «🔗 Склеить»
-        return _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
+        t0 = time.time()
+        res = _chars_clips_worker(clusters, cfgd['video'], clips_root, ff, cfgd)
+        _bench_line('Chars', 'нарезка клипов',
+                    len(res) if isinstance(res, (list, tuple)) else 1, 'клипов', t0)
+        return res
 
     def _chars_stage_crops(cfgd, clusters):
         """Auto-crop of selected characters via SAM 2.1 point prompts.
@@ -6910,9 +6980,15 @@ async def index_page():
         selected = [by_id[c['id']] for c in clusters if c['id'] in by_id]
         if not selected:
             raise Exception('Выбранные персонажи не найдены — перезапустите этап «Персонажи»')
+        t0 = time.time()
         datasets = _chars_crops_worker(selected, ana, crops_root,
                                        float(cfgd.get('crop_pad_pct', 5.0)) / 100.0,
                                        bool(cfgd.get('crop_transparent', False)))
+        try:
+            _n_crops = sum(len(d['files']) for d in datasets)
+        except Exception:
+            _n_crops = len(datasets) if isinstance(datasets, (list, tuple)) else 0
+        _bench_line('Chars', 'автокроп SAM 2.1', _n_crops, 'кропов', t0)
         return {'crops_root': crops_root, 'total_characters': len(ana['clusters']),
                 'datasets': datasets}
 
@@ -8569,10 +8645,12 @@ async def index_page():
                                 chunks =[all_files_for_index[i:i + chunk_size] for i in range(0, len(all_files_for_index), chunk_size)]
                             else:
                                 chunks =[all_files_for_index]
+                            _cache_meter = _SpeedMeter(len(all_files_for_index), "Индексатор (кэш)", tab="Cache")
 
                             state.add_log(f"Всего файлов: {len(all_files_for_index)}. Разобьем на {len(chunks)} блок(ов).")
 
                             for idx, chunk in enumerate(chunks):
+                                _cache_meter.tick(len(chunk))
                                 if search_engine.cancel_flag: break
                                 if len(chunks) > 1:
                                     state.add_log(f"🔄 === ОБРАБОТКА БЛОКА {idx+1}/{len(chunks)} ({len(chunk)} файлов) === 🔄")
@@ -8625,6 +8703,7 @@ async def index_page():
                                     tag_engine.unload()
                                     face_engine.build_cache(cache_dir.value, tuple(exts_media), override_files=chunk)
 
+                            _cache_meter.finish()
                             state.add_log("🎉 Полная индексация успешно завершена!")
                         except Exception as e: state.add_log(f"❌ Ошибка индексации: {e}")
                         finally:
@@ -8941,6 +9020,7 @@ async def index_page():
                                 cluster_quant_mode.value, chk_align_domains.value,
                                 eps_auto=bool(chk_eps_auto.value)
                             )
+                            if getattr(cluster_engine, 'last_meter', None): cluster_engine.last_meter.finish()
                             state.cluster_results = res
                             for cluster in res:
                                 for p in cluster["paths"]: state.sel_cluster[p] = False
