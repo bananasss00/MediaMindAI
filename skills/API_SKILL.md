@@ -163,7 +163,44 @@ Clusters `{name, count, truncated, files: [...]}`; names are
 
 Files land in `dest/<Cluster_name>/`. Same `auto`/`all`/`paths` selection.
 
-### 3.3 Supporting endpoints
+### 3.3 Unique characters over frames (faces)
+
+#### `POST /api/characters/count` — count distinct characters in a folder of frames
+
+Detects faces (InsightFace buffalo_l) in every image, clusters the face
+embeddings with DBSCAN on cosine distance, and reports one cluster per distinct
+character. Ideal for a per-second frame extraction of a video.
+
+```json
+{
+  "dir": "A:\\vid_tmp\\frames",
+  "eps": 0.5,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "max_frames": 0,
+  "crops_dir": null,
+  "wait": true,
+  "timeout": 600
+}
+```
+
+- `dir` — folder of frames/images (non-recursive, sorted).
+- `eps` — DBSCAN cosine distance, the «same person» threshold. InsightFace
+  standard same-person band is ~0.5–0.64; **dark/bloodied/dirty footage needs
+  0.6–0.7** or one character splits into several clusters.
+- `min_samples` — minimum faces per cluster to count as a character (2 = a face
+  seen at least twice; singletons become noise).
+- `det_thresh` — face detection confidence filter (applied on `det_score`).
+- `max_frames` — 0 = process all.
+- `crops_dir` — where to save one representative face crop per character
+  (default `<dir>_characters`).
+- Response `characters_result`: `{frames_processed, faces_found, characters,
+  noise_faces, eps, min_samples, crops_dir, clusters[]}`; each cluster:
+  `{id, faces, frames, time_range_sec, first_frames[], crop}`.
+
+#### `GET /api/characters/results` — last characters run (same payload, cached)
+
+### 3.4 Supporting endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -177,6 +214,8 @@ Files land in `dest/<Cluster_name>/`. Same `auto`/`all`/`paths` selection.
 | GET | `/api/tasks/{task_id}` | one task status (live progress while running) |
 | POST | `/api/tasks/cancel` | cancel active task (`{}`) or specific one (`{"task_id": ...}`) |
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | list media files of a folder |
+| POST | `/api/characters/count` | count unique characters by face clusters over a frames folder |
+| GET | `/api/characters/results` | last characters run payload |
 | GET | `/media/<full path>` | the file itself (URL-encoded path) |
 | GET | `/thumb/<full path>` | 300x300 thumbnail, cached by content hash |
 
@@ -212,7 +251,24 @@ curl -X POST http://127.0.0.1:8190/api/cluster/apply -H "Content-Type: applicati
      -d '{"action":"move","dest":"D:\\сортировка","mode":"all","groups":["Cluster_005","Cluster_001"]}'
 ```
 
-### 4.3 Python (stdlib only)
+### 4.3 Count unique characters in a video (per-second frames)
+
+```bash
+# 1. Extract one frame per second into a subfolder
+mkdir -p "A:/vid_tmp/frames"
+"D:/Programs/Portable/yt-dlp/ffmpeg.exe" -i "A:/vid_tmp/video.mp4" \
+     -vf fps=1 -q:v 2 -start_number 1 "A:/vid_tmp/frames/frame_%04d.jpg" -y
+
+# 2. Count distinct characters (raise eps to 0.6-0.7 for dark/bloody footage)
+curl -X POST http://127.0.0.1:8190/api/characters/count -H "Content-Type: application/json" \
+     -d '{"dir":"A:\\vid_tmp\\frames","eps":0.7,"min_samples":2,"wait":true,"timeout":600}'
+```
+
+`characters` in the response = number of distinct characters; `clusters[]` gives
+each character's face count, time range and a representative crop for visual
+verification. Singletons that match nothing land in `noise_faces`.
+
+### 4.4 Python (stdlib only)
 
 ```python
 import json, time, urllib.request

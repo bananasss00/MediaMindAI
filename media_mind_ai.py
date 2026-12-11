@@ -9488,8 +9488,10 @@ def _api_characters_worker(task, params):
                 img_bgr = face_engine._prep_image_bgr(p)
                 if img_bgr is None:
                     continue
-                for f in face_engine.app.get(img_bgr, det_thresh=params['det_thresh']):
-                    faces.append((p, f.bbox, float(f.det_score), f.embedding))
+                # insightface 0.7.3: get() без det_thresh — фильтруем по det_score сами
+                for f in face_engine.app.get(img_bgr):
+                    if float(f.det_score) >= params['det_thresh']:
+                        faces.append((p, f.bbox, float(f.det_score), f.embedding))
             except Exception as e:
                 state.add_log(f'[API] Кадр {os.path.basename(p)}: {e}')
             state.progress = (i + 1) / len(files)

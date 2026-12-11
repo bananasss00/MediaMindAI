@@ -85,6 +85,34 @@ Swagger UI: `http://127.0.0.1:<порт>/api/docs` · OpenAPI: `/api/openapi.jso
 ### `POST /api/cluster/apply` — та же схема, что и dupes/apply
 Кладёт файлы в `dest/<Имя кластера>/`.
 
+### `POST /api/characters/count` — уникальные персонажи по кадрам
+Детекция лиц (InsightFace buffalo_l) в папке с кадрами → эмбеддинги → кластеризация
+DBSCAN по косинусной дистанции. Один кластер = один персонаж.
+```json
+{
+  "dir": "A:\\vid_tmp\\frames",
+  "eps": 0.5,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "max_frames": 0,
+  "crops_dir": null,
+  "wait": true,
+  "timeout": 600
+}
+```
+- `eps` — порог «тот же человек» (косинусная дистанция). Стандарт InsightFace
+  ~0.5–0.64; для тёмных/кровавых/грязных кадров нужно **0.6–0.7**, иначе один
+  персонаж дробится на несколько кластеров.
+- `min_samples` — минимум лиц в кластере (2 = лицо видно минимум дважды;
+  одиночные лица уходят в `noise_faces`).
+- `crops_dir` — куда класть крап-представителя каждого персонажа
+  (по умолчанию `<dir>_characters`).
+- Ответ `characters_result`: `{frames_processed, faces_found, characters,
+  noise_faces, eps, min_samples, crops_dir, clusters[]}`; кластер:
+  `{id, faces, frames, time_range_sec, first_frames[], crop}`.
+
+### `GET /api/characters/results` — последний запуск подсчёта персонажей (кэш)
+
 ## Обслуживающие эндпоинты
 
 | Метод | Путь | Назначение |
@@ -99,6 +127,8 @@ Swagger UI: `http://127.0.0.1:<порт>/api/docs` · OpenAPI: `/api/openapi.jso
 | GET | `/api/tasks/{task_id}` | статус задачи (для running — живой прогресс) |
 | POST | `/api/tasks/cancel` | отменить активную задачу (тело `{}`) или конкретную `{"task_id": "..."}` |
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | список медиафайлов папки |
+| POST | `/api/characters/count` | уникальные персонажи по кадрам (лица) |
+| GET | `/api/characters/results` | последний запуск подсчёта персонажей |
 | GET | `/media/<полный путь>` | сам файл (существующий роут UI) |
 | GET | `/thumb/<полный путь>` | миниатюра 300x300 (кэшируется по хешу контента) |
 
