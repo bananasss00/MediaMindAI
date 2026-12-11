@@ -11260,6 +11260,27 @@ def _api_crops_cut_worker(task, params):
         datasets = _chars_crops_worker(selected, ana, crops_root,
                                       float(params.get('pad_ratio', 0.05)),
                                       bool(params.get('transparent_bg', False)))
+        # Representative previews: ONLY for selected characters, written as
+        # <crops_root>/character_NN_preview.png (crop file bytes copied as-is).
+        # The double-extension character_NN_from_*.jpg.jpg files written into
+        # the root by the analysis step are removed for every cluster, so the
+        # root keeps nothing for unselected clusters.
+        selected_ids = {c['id'] for c in selected}
+        for c in clusters:
+            src = c.get('crop') or ''
+            if not src or not os.path.isfile(src):
+                continue
+            if c['id'] in selected_ids:
+                shutil.copyfile(src, os.path.join(
+                    crops_root, f"character_{c['id']:02d}_preview.png"))
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+        for d in datasets:
+            prev = os.path.join(crops_root, f"character_{d['id']:02d}_preview.png")
+            if os.path.isfile(prev):
+                d['crop'] = prev
         result = {'crops_root': crops_root, 'total_characters': len(clusters),
                   'datasets': datasets}
         state.crops_result = result
