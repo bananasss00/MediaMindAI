@@ -10552,9 +10552,17 @@ def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames
     if cached is not None:
         cached_faces, cached_nums = cached
         if all(os.path.exists(p) for p, _bb, _s, _e, _lm, _fr in cached_faces):
-            faces = cached_faces
-            face_nums = cached_nums
-            cache_hit = True
+            # Self-heal: the cache predates the frontal-first fix — entries lack
+            # the per-face frontality field (or landmarks). Re-run detection once
+            # over the same frames so frontal-first selection applies; complete
+            # caches stay on the fast path (cache_hit, no re-detection).
+            needs_front = any((f[5] is None) or (f[4] is None) for f in cached_faces)
+            if needs_front:
+                state.add_log(f'[Датасеты] Кэш детекции без фронтальности — пересчитываю детекцию ({len(sample)} кадров)...')
+            else:
+                faces = cached_faces
+                face_nums = cached_nums
+                cache_hit = True
     if not cache_hit:
         state.add_log(f'[Датасеты] Детекция лиц в {len(sample)} кадрах (шаг {stride})...')
         for i, p in enumerate(sample):
