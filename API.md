@@ -107,11 +107,64 @@ DBSCAN по косинусной дистанции. Один кластер = �
   одиночные лица уходят в `noise_faces`).
 - `crops_dir` — куда класть крап-представителя каждого персонажа
   (по умолчанию `<dir>_characters`).
-- Ответ `characters_result`: `{frames_processed, faces_found, characters,
+- `Ответ` `characters_result`: `{frames_processed, faces_found, characters,
   noise_faces, eps, min_samples, crops_dir, clusters[]}`; кластер:
-  `{id, faces, frames, time_range_sec, first_frames[], crop}`.
+  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
+  (`all_frames` — полный список кадров, где встречалось лицо персонажа).
 
 ### `GET /api/characters/results` — последний запуск подсчёта персонажей (кэш)
+
+### `POST /api/characters/dataset` — датасеты кадров по персонажам
+Для каждого выбранного персонажа создаёт подпапку `dest_root/<character_NN>/`
+и копирует туда все кадры, где встречалось его лицо (полный `all_frames`
+кластера, а не первые 10).
+```json
+{
+  "dir": "A:\\vid_tmp\\frames",
+  "eps": 0.7,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "crops_dir": null,
+  "dest_root": "A:\\vid_tmp\\datasets",
+  "select_crops": ["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
+  "select_ids": null,
+  "select_frames": null,
+  "select_all": false,
+  "do_copy": true,
+  "wait": true,
+  "timeout": 600
+}
+```
+- Выбор персонажа: `select_ids` (1-based ID кластеров), `select_crops` (крапы —
+  сопоставление по номеру исходного кадра в имени `from_frame_NNNN`),
+  `select_frames` (номера кадров-представителей) или `select_all`.
+- `do_copy: false` — dry run: только список того, что будет скопировано.
+- Ответ `dataset_result`: `{dest_root, copy, eps, total_characters, datasets[]}`;
+  датасет: `{label, id, crop, dest, frames, time_range_sec, files[]}`.
+
+### `POST /api/face/search` — поиск по лицу (вкладка «Поиск по лицу»)
+Референсное фото с лицом → косинусное сходство эмбеддингов лиц по файлам папок.
+Результаты отсортированы по убыванию сходства.
+```json
+{
+  "ref_img": "A:\\univer\\ref_face.jpg",
+  "dirs": ["A:\\comfyui-temp\\output"],
+  "threshold": 0.40,
+  "images": true,
+  "videos": false,
+  "batch_size": 16,
+  "wait": true,
+  "timeout": 900
+}
+```
+- `ref_img` — файл-референс; тесные крапы лица могут не детектиться — лучше
+  полное фото с лицом.
+- `threshold` — мин. сходство (по умолчанию 0.40, как в UI).
+- `videos` — видео сканируются по первому кадру.
+- Ответ `face_result`: `{ref_img, dirs, threshold, matches, results[]}`;
+  элемент результатов: `{similarity, path}`.
+
+### `GET /api/face/results` — последний поиск по лицу (кэш)
 
 ## Обслуживающие эндпоинты
 
@@ -129,6 +182,9 @@ DBSCAN по косинусной дистанции. Один кластер = �
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | список медиафайлов папки |
 | POST | `/api/characters/count` | уникальные персонажи по кадрам (лица) |
 | GET | `/api/characters/results` | последний запуск подсчёта персонажей |
+| POST | `/api/characters/dataset` | датасеты кадров по персонажам (копирование) |
+| POST | `/api/face/search` | поиск по лицу по референс-фото |
+| GET | `/api/face/results` | последний поиск по лицу |
 | GET | `/media/<полный путь>` | сам файл (существующий роут UI) |
 | GET | `/thumb/<полный путь>` | миниатюра 300x300 (кэшируется по хешу контента) |
 

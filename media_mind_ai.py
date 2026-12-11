@@ -9462,70 +9462,79 @@ class CharacterCountRequest(BaseModel):
     timeout: float = 600
 
 
-def _api_characters_worker(task, params):
+def _crop_source_frame(crop_ref):
+    """Номер исходного кадра из имени крапа вида character_04_from_frame_0147.jpg."""
     import re as _re
-    state.is_processing = True
-    search_engine.cancel_flag = False
-    task.status = 'running'
-    task.started_at = time.time()
-    try:
-        frames_dir = params['dir']
-        files = sorted(
-            os.path.join(frames_dir, f) for f in os.listdir(frames_dir)
-            if f.lower().endswith(SUPPORTED_IMAGES))
-        if params['max_frames']:
-            files = files[:params['max_frames']]
-        if not files:
-            raise Exception(f'В папке нет изображений: {frames_dir}')
+    if not crop_ref:
+        return None
+    m = _re.search(r'from_frame_(\d+)', os.path.basename(crop_ref.replace('\\', '/')))
+    return int(m.group(1)) if m else None
 
-        face_engine.load_model()
-        state.add_log(f'[API] Персонажи: детекция лиц в {len(files)} кадрах...')
-        faces = []  # (path, bbox, det_score, embedding)
-        for i, p in enumerate(files):
-            if search_engine.cancel_flag:
-                raise Exception('Инференс отменен пользователем.')
-            try:
-                img_bgr = face_engine._prep_image_bgr(p)
-                if img_bgr is None:
-                    continue
-                # insightface 0.7.3: get() без det_thresh — фильтруем по det_score сами
-                for f in face_engine.app.get(img_bgr):
-                    if float(f.det_score) >= params['det_thresh']:
-                        faces.append((p, f.bbox, float(f.det_score), f.embedding))
-            except Exception as e:
-                state.add_log(f'[API] Кадр {os.path.basename(p)}: {e}')
-            state.progress = (i + 1) / len(files)
-            state.status_text = f'Персонажи: кадры {i + 1}/{len(files)}'
 
-        if not faces:
-            raise Exception('Лица не найдены ни в одном кадре')
+def _api_characters_analyze(frames_dir, eps, min_samples, det_thresh, max_frames,
+                            crops_dir, save_crops=True):
+    """Детекция лиц + кластеризация DBSCAN по папке с кадрами.
 
-        X = np.array([f[3] for f in faces], dtype=np.float32)
-        X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-12)
-        if not SKLEARN_AVAILABLE:
-            raise Exception('Установите scikit-learn: pip install scikit-learn')
-        labels = DBSCAN(eps=params['eps'], min_samples=params['min_samples'],
-                        metric='cosine').fit_predict(X)
+    Возвращает dict: files, faces, clusters[] (id, faces, frames, time_range_sec,
+    first_frames, all_frames, crop), noise, crops_dir. Каждый кластер — один
+    персонаж; all_frames — полный список кадров, где встречалось его лицо."""
+    import re as _re
+    files = sorted(
+        os.path.join(frames_dir, f) for f in os.listdir(frames_dir)
+        if f.lower().endswith(SUPPORTED_IMAGES))
+    if max_frames:
+        files = files[:max_frames]
+    if not files:
+        raise Exception(f'В папке нет изображений: {frames_dir}')
 
-        clusters = defaultdict(list)
-        noise = 0
-        for idx, lbl in enumerate(labels):
-            if lbl == -1:
-                noise += 1
-            else:
-                clusters[int(lbl)].append(idx)
+    face_engine.load_model()
+    state.add_log(f'[API] Персонажи: детекция лиц в {len(files)} кадрах...')
+    faces = []  # (path, bbox, det_score, embedding)
+    for i, p in enumerate(files):
+        if search_engine.cancel_flag:
+            raise Exception('Инференс отменен пользователем.')
+        try:
+            img_bgr = face_engine._prep_image_bgr(p)
+            if img_bgr is None:
+                continue
+            # insightface 0.7.3: get() без det_thresh — фильтруем по det_score сами
+            for f in face_engine.app.get(img_bgr):
+                if float(f.det_score) >= det_thresh:
+                    faces.append((p, f.bbox, float(f.det_score), f.embedding))
+        except Exception as e:
+            state.add_log(f'[API] Кадр {os.path.basename(p)}: {e}')
+        state.progress = (i + 1) / len(files)
+        state.status_text = f'Персонажи: кадры {i + 1}/{len(files)}'
 
-        crops_dir = params['crops_dir'] or (frames_dir.rstrip('\\/') + '_characters')
+    if not faces:
+        raise Exception('Лица не найдены ни в одном кадре')
+
+    X = np.array([f[3] for f in faces], dtype=np.float32)
+    X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-12)
+    if not SKLEARN_AVAILABLE:
+        raise Exception('Установите scikit-learn: pip install scikit-learn')
+    labels = DBSCAN(eps=eps, min_samples=min_samples, metric='cosine').fit_predict(X)
+
+    clusters = defaultdict(list)
+    noise = 0
+    for idx, lbl in enumerate(labels):
+        if lbl == -1:
+            noise += 1
+        else:
+            clusters[int(lbl)].append(idx)
+
+    if crops_dir:
         os.makedirs(crops_dir, exist_ok=True)
-        out_clusters = []
-        ordered = sorted(clusters.items(), key=lambda kv: -len(kv[1]))
-        for cid, members in ordered:
-            # представитель кластера — самое крупное лицо (по площади bbox)
-            best = max(members, key=lambda j: max(0, faces[j][1][2] - faces[j][1][0])
-                       * max(0, faces[j][1][3] - faces[j][1][1]))
-            path, bbox, score, _emb = faces[best]
-            x1, y1, x2, y2 = [int(v) for v in bbox]
-            crop_path = ''
+    out_clusters = []
+    ordered = sorted(clusters.items(), key=lambda kv: -len(kv[1]))
+    for cid, members in ordered:
+        # представитель кластера — самое крупное лицо (по площади bbox)
+        best = max(members, key=lambda j: max(0, faces[j][1][2] - faces[j][1][0])
+                   * max(0, faces[j][1][3] - faces[j][1][1]))
+        path, bbox, score, _emb = faces[best]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        crop_path = ''
+        if save_crops and crops_dir:
             try:
                 img = Image.open(path).convert('RGB').crop((max(0, x1), max(0, y1), x2, y2))
                 crop_name = f'character_{len(out_clusters) + 1:02d}_from_{os.path.basename(path)}'
@@ -9533,33 +9542,48 @@ def _api_characters_worker(task, params):
                 crop_path = os.path.join(crops_dir, crop_name + '.jpg')
             except Exception as e:
                 state.add_log(f'[API] Крап кластера {cid}: {e}')
-            frame_paths = sorted({faces[j][0] for j in members})
-            secs = []
-            for fp in frame_paths:
-                m = _re.search(r'(\d+)', os.path.basename(fp))
-                if m:
-                    secs.append(int(m.group(1)) - 1)  # frame_0001 = секунда 0
-            out_clusters.append({
-                'id': len(out_clusters) + 1,
-                'faces': len(members),
-                'frames': len(frame_paths),
-                'time_range_sec': [min(secs), max(secs)] if secs else None,
-                'first_frames': frame_paths[:10],
-                'crop': crop_path,
-            })
+        frame_paths = sorted({faces[j][0] for j in members})
+        secs = []
+        for fp in frame_paths:
+            m = _re.search(r'(\d+)', os.path.basename(fp))
+            if m:
+                secs.append(int(m.group(1)) - 1)  # frame_0001 = секунда 0
+        out_clusters.append({
+            'id': len(out_clusters) + 1,
+            'faces': len(members),
+            'frames': len(frame_paths),
+            'time_range_sec': [min(secs), max(secs)] if secs else None,
+            'first_frames': frame_paths[:10],
+            'all_frames': frame_paths,
+            'crop': crop_path,
+        })
+    return {'files': files, 'faces': faces, 'clusters': out_clusters,
+            'noise': noise, 'crops_dir': crops_dir}
 
+
+def _api_characters_worker(task, params):
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        frames_dir = params['dir']
+        crops_dir = params['crops_dir'] or (frames_dir.rstrip('\\/') + '_characters')
+        ana = _api_characters_analyze(frames_dir, params['eps'], params['min_samples'],
+                                      params['det_thresh'], params['max_frames'], crops_dir)
         result = {
-            'frames_processed': len(files),
-            'faces_found': len(faces),
-            'characters': len(clusters),
-            'noise_faces': noise,
+            'frames_processed': len(ana['files']),
+            'faces_found': len(ana['faces']),
+            'characters': len(ana['clusters']),
+            'noise_faces': ana['noise'],
             'eps': params['eps'],
             'min_samples': params['min_samples'],
             'det_thresh': params['det_thresh'],
             'crops_dir': crops_dir,
-            'clusters': out_clusters,
+            'clusters': ana['clusters'],
         }
-        state.add_log(f'[API] ✅ Perсонажей: {len(clusters)} (лиц всего {len(faces)}, шум {noise})')
+        state.add_log(f"[API] ✅ Персонажей: {len(ana['clusters'])} "
+                      f"(лиц всего {len(ana['faces'])}, шум {ana['noise']})")
         task.result = result
         global api_characters_last
         api_characters_last = {'dir': frames_dir, 'params': params, 'result': result,
@@ -9610,6 +9634,220 @@ def api_characters_results():
     if api_characters_last is None:
         raise HTTPException(404, 'Подсчёт персонажей ещё не запускался')
     return api_characters_last
+
+
+class CharacterDatasetRequest(BaseModel):
+    dir: str                            # папка с кадрами
+    eps: float = 0.7
+    min_samples: int = 2
+    det_thresh: float = 0.5
+    max_frames: int = 0
+    crops_dir: Optional[str] = None
+    dest_root: str                      # куда создавать подпапки персонажей
+    select_ids: Optional[list] = None   # 1-based ID кластеров
+    select_crops: Optional[list] = None # крапы (имя/путь) — сопоставление по исходному кадру
+    select_frames: Optional[list] = None# номера исходных кадров-представителей
+    select_all: bool = False
+    do_copy: bool = True                # False = dry run (только показать, что копируется)
+    wait: bool = True
+    timeout: float = 600
+
+
+def _api_characters_dataset_worker(task, params):
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        frames_dir = params['dir']
+        crops_dir = params['crops_dir'] or (frames_dir.rstrip('\\/') + '_characters')
+        ana = _api_characters_analyze(frames_dir, params['eps'], params['min_samples'],
+                                      params['det_thresh'], params['max_frames'], crops_dir)
+        clusters = ana['clusters']
+
+        # Выборка персонажей: по ID, по номеру исходного кадра крапа-представителя или все.
+        want_ids = set(int(x) for x in (params['select_ids'] or []))
+        want_frames = set(int(x) for x in (params['select_frames'] or []))
+        for c in (params['select_crops'] or []):
+            fn = _crop_source_frame(c)
+            if fn is not None:
+                want_frames.add(fn)
+        selected = []
+        for c in clusters:
+            crop_fn = _crop_source_frame(c['crop'])
+            if params['select_all'] or c['id'] in want_ids or \
+               (crop_fn is not None and crop_fn in want_frames):
+                selected.append(c)
+        if not selected:
+            raise Exception('Ни один кластер не выбран (проверь select_ids/select_crops/select_frames)')
+
+        dest_root = params['dest_root']
+        os.makedirs(dest_root, exist_ok=True)
+        datasets = []
+        for c in selected:
+            label = f"character_{c['id']:02d}"
+            sub = os.path.join(dest_root, label)
+            os.makedirs(sub, exist_ok=True)
+            copied = []
+            for fp in c['all_frames']:
+                dst = os.path.join(sub, os.path.basename(fp))
+                if params['copy']:
+                    shutil.copy2(fp, dst)
+                copied.append(dst if params['copy'] else os.path.basename(fp))
+            datasets.append({
+                'label': label,
+                'id': c['id'],
+                'crop': c['crop'],
+                'dest': sub,
+                'frames': len(c['all_frames']),
+                'time_range_sec': c['time_range_sec'],
+                'files': copied,
+            })
+        result = {
+            'dest_root': dest_root,
+            'copy': params['copy'],
+            'eps': params['eps'],
+            'total_characters': len(clusters),
+            'datasets': datasets,
+        }
+        state.add_log(f"[API] ✅ Датасеты: {len(datasets)} персонажей -> {dest_root}")
+        task.result = result
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка сборки датасетов: {e}')
+    finally:
+        state.is_processing = False
+        state.progress = 1.0
+        task.finished_at = time.time()
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+@app.post('/api/characters/dataset')
+async def api_characters_dataset(req: CharacterDatasetRequest):
+    if not req.dir or not os.path.isdir(req.dir):
+        raise HTTPException(400, 'dir: укажите существующую папку с кадрами')
+    if not req.dest_root:
+        raise HTTPException(400, 'dest_root: укажите папку для подпапок персонажей')
+    if not (req.select_ids or req.select_crops or req.select_frames or req.select_all):
+        raise HTTPException(400, 'Выберите персонажей: select_ids / select_crops / select_frames / select_all')
+    params = {
+        'dir': req.dir, 'eps': float(req.eps), 'min_samples': max(1, int(req.min_samples)),
+        'det_thresh': float(req.det_thresh), 'max_frames': int(req.max_frames),
+        'crops_dir': req.crops_dir, 'dest_root': req.dest_root,
+        'select_ids': req.select_ids, 'select_crops': req.select_crops,
+        'select_frames': req.select_frames, 'select_all': req.select_all,
+        'copy': req.do_copy,
+    }
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create('characters-dataset', params)
+        state.is_processing = True
+        threading.Thread(target=_api_characters_dataset_worker, args=(task, params),
+                         daemon=True, name='api-characters-dataset').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            out['dataset_result'] = task.result
+        return out
+    return task.as_dict(with_result=False)
+
+
+class FaceSearchRequest(BaseModel):
+    ref_img: str                        # фото с лицом (референс/шаблон)
+    dirs: list                         # папки для поиска
+    threshold: float = 0.40            # мин. сходство косинусного косинуса (как во вкладке «Поиск по лицу»)
+    images: bool = True
+    videos: bool = False               # видео — по первому кадру
+    batch_size: int = 16
+    wait: bool = True
+    timeout: float = 900
+
+
+def _api_face_search_worker(task, params):
+    state.is_processing = True
+    search_engine.cancel_flag = False
+    task.status = 'running'
+    task.started_at = time.time()
+    try:
+        exts = []
+        if params['images']:
+            exts.extend(SUPPORTED_IMAGES)
+        if params['videos']:
+            exts.extend(SUPPORTED_VIDEOS)
+        face_engine.batch_size = params['batch_size']
+        state.add_log(f"[API] Поиск по лицу: ref={os.path.basename(params['ref_img'])}, "
+                      f"папок={len(params['dirs'])}, порог={params['threshold']}")
+        # Как во вкладке «Поиск по лицу»: освобождаем VRAM от других движков
+        search_engine._unload_embedding_model()
+        aesthetic_engine.unload()
+        nsfw_engine.unload()
+        tag_engine.unload()
+
+        results = []
+        for d in params['dirs']:
+            results.extend(face_engine.search_faces(params['ref_img'], d, tuple(exts), params['threshold']))
+        results.sort(key=lambda x: x[0], reverse=True)
+        result = {
+            'ref_img': params['ref_img'],
+            'dirs': params['dirs'],
+            'threshold': params['threshold'],
+            'matches': len(results),
+            'results': [{'similarity': round(float(s), 4), 'path': p} for s, p in results],
+        }
+        state.add_log(f'[API] ✅ Поиск по лицу: совпадений {len(results)}')
+        task.result = result
+        global api_face_last
+        api_face_last = {'params': params, 'result': result,
+                         'task_id': task.task_id, 'ts': time.time()}
+    except Exception as e:
+        task.error = f'{type(e).__name__}: {e}'
+        state.add_log(f'[API] ❌ Ошибка поиска по лицу: {e}')
+    finally:
+        state.is_processing = False
+        state.progress = 1.0
+        task.finished_at = time.time()
+        if task.status != 'cancelled':
+            task.status = 'error' if task.error else 'done'
+
+
+api_face_last = None
+
+
+@app.post('/api/face/search')
+async def api_face_search(req: FaceSearchRequest):
+    if not req.ref_img or not os.path.isfile(req.ref_img):
+        raise HTTPException(400, 'ref_img: файл не найден')
+    dirs = [d for d in (req.dirs or []) if d and os.path.isdir(d)]
+    if not dirs:
+        raise HTTPException(400, 'dirs: укажите хотя бы одну существующую папку')
+    if not (req.images or req.videos):
+        raise HTTPException(400, 'Включите хотя бы один из флагов images/videos')
+    params = {
+        'ref_img': req.ref_img, 'dirs': dirs, 'threshold': float(req.threshold),
+        'images': req.images, 'videos': req.videos, 'batch_size': max(1, int(req.batch_size)),
+    }
+    with api_start_lock:
+        _api_check_busy()
+        task = api_tasks.create('face-search', params)
+        state.is_processing = True
+        threading.Thread(target=_api_face_search_worker, args=(task, params),
+                         daemon=True, name='api-face-search').start()
+    if req.wait:
+        await _api_wait_for_task(task, req.timeout)
+        out = task.as_dict()
+        if task.status == 'done':
+            out['face_result'] = task.result
+        return out
+    return task.as_dict(with_result=False)
+
+
+@app.get('/api/face/results')
+def api_face_results():
+    if api_face_last is None:
+        raise HTTPException(404, 'Поиск по лицу ещё не запускался')
+    return api_face_last
 
 
 if __name__ in {"__main__", "__mp_main__"}:

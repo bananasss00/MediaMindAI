@@ -196,11 +196,73 @@ character. Ideal for a per-second frame extraction of a video.
   (default `<dir>_characters`).
 - Response `characters_result`: `{frames_processed, faces_found, characters,
   noise_faces, eps, min_samples, crops_dir, clusters[]}`; each cluster:
-  `{id, faces, frames, time_range_sec, first_frames[], crop}`.
+  `{id, faces, frames, time_range_sec, first_frames[], all_frames[], crop}`
+  (`all_frames` = every frame where the character's face was detected).
 
 #### `GET /api/characters/results` — last characters run (same payload, cached)
 
-### 3.4 Supporting endpoints
+#### `POST /api/characters/dataset` — per-character frame datasets
+
+For each selected character creates `dest_root/<character_NN>/` and copies
+every frame where that character's face was detected (full `all_frames`, not
+just the first 10).
+
+```json
+{
+  "dir": "A:\\vid_tmp\\frames",
+  "eps": 0.7,
+  "min_samples": 2,
+  "det_thresh": 0.5,
+  "crops_dir": null,
+  "dest_root": "A:\\vid_tmp\\datasets",
+  "select_crops": ["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
+  "select_ids": null,
+  "select_frames": null,
+  "select_all": false,
+  "do_copy": true,
+  "wait": true,
+  "timeout": 600
+}
+```
+
+- Character selection: `select_ids` (1-based cluster ids), `select_crops`
+  (crops — matched by the source frame number in `from_frame_NNNN`),
+  `select_frames` (representative frame numbers), or `select_all`.
+- `do_copy: false` = dry run: only lists what would be copied.
+- Response `dataset_result`: `{dest_root, copy, eps, total_characters,
+  datasets[]}`; each dataset: `{label, id, crop, dest, frames,
+  time_range_sec, files[]}`.
+
+### 3.4 Face search (tab «Поиск по лицу»)
+
+#### `POST /api/face/search` — find files containing a reference face
+
+Reference photo with a face → cosine similarity of face embeddings over the
+given folders; results sorted by similarity descending.
+
+```json
+{
+  "ref_img": "A:\\univer\\ref_face.jpg",
+  "dirs": ["A:\\comfyui-temp\\output"],
+  "threshold": 0.40,
+  "images": true,
+  "videos": false,
+  "batch_size": 16,
+  "wait": true,
+  "timeout": 900
+}
+```
+
+- `ref_img` — reference file; tight face crops may fail detection — use a
+  full photo with the face visible.
+- `threshold` — minimum similarity (default 0.40, same as the UI tab).
+- `videos` — videos are scanned by their first frame.
+- Response `face_result`: `{ref_img, dirs, threshold, matches, results[]}`;
+  each result: `{similarity, path}`.
+
+#### `GET /api/face/results` — last face search (same payload, cached)
+
+### 3.5 Supporting endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -216,6 +278,9 @@ character. Ideal for a per-second frame extraction of a video.
 | GET | `/api/files?dir=...&type=image\|video\|text\|all&limit=5000` | list media files of a folder |
 | POST | `/api/characters/count` | count unique characters by face clusters over a frames folder |
 | GET | `/api/characters/results` | last characters run payload |
+| POST | `/api/characters/dataset` | copy per-character frame datasets into subfolders |
+| POST | `/api/face/search` | find files matching a reference face |
+| GET | `/api/face/results` | last face search payload |
 | GET | `/media/<full path>` | the file itself (URL-encoded path) |
 | GET | `/thumb/<full path>` | 300x300 thumbnail, cached by content hash |
 
@@ -268,7 +333,27 @@ curl -X POST http://127.0.0.1:8190/api/characters/count -H "Content-Type: applic
 each character's face count, time range and a representative crop for visual
 verification. Singletons that match nothing land in `noise_faces`.
 
-### 4.4 Python (stdlib only)
+### 4.4 Per-character datasets and face search
+
+```bash
+# Datasets: one subfolder per character with every frame where they appear
+curl -X POST http://127.0.0.1:8190/api/characters/dataset -H "Content-Type: application/json" \
+     -d '{"dir":"A:\\vid_tmp\\frames","eps":0.7,"dest_root":"A:\\vid_tmp\\datasets",
+          "select_crops":["A:\\vid_tmp\\chars_e0.70\\character_04_from_frame_0147.jpg.jpg"],
+          "do_copy":true,"wait":true,"timeout":600}'
+
+# Face search over a folder using a full reference photo
+curl -X POST http://127.0.0.1:8190/api/face/search -H "Content-Type: application/json" \
+     -d '{"ref_img":"A:\\univer\\ref_face.jpg","dirs":["A:\\comfyui-temp\\output"],
+          "threshold":0.40,"wait":true,"timeout":900}'
+```
+
+Select characters by crop path (matched on the `from_frame_NNNN` source frame),
+by cluster `id`, or `select_all`. Note: two clusters whose representative crop
+comes from the same frame will both match one crop path — check the response
+`datasets[]` and drop extras if you asked for fewer characters.
+
+### 4.5 Python (stdlib only)
 
 ```python
 import json, time, urllib.request
